@@ -1,5 +1,6 @@
 """State and structured-output schemas for the support agent graph."""
 
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from langchain_core.messages import AnyMessage
@@ -37,6 +38,14 @@ class PersonalInfo(TypedDict):
     facts: list[str]
 
 
+@dataclass
+class SupportContext:
+    """Run context for the issue agent. Its tools read the user ID from here, never from
+    the model, so the model cannot list or create bugs for another user."""
+
+    user_id: str
+
+
 class SupportChatState(TypedDict):
     # Conversation history for this session; the checkpointer saves it per thread_id.
     messages: Annotated[list[AnyMessage], add_messages]
@@ -53,6 +62,5 @@ class SupportChatState(TypedDict):
     created_issue: dict | None  # new issue row inserted into Postgres
     search_results: list[str] | None  # knowledge base passages
     solved: bool | None  # whether the knowledge base had a solution
-    bug_approved: bool | None  # the user's answer to "create a new bug?"
     listed_bugs: bool | None  # the user's bug list was shown
     response: str | None

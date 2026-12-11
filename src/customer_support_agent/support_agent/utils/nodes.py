@@ -3,15 +3,30 @@
 import re
 from datetime import date, timedelta
 
+from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    HumanInTheLoopMiddleware,
+    ModelCallLimitMiddleware,
+    SummarizationMiddleware,
+)
+from langchain.agents.structured_output import ToolStrategy
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from customer_support_agent.longtermmemory import LongTermMemory
 
-from .state import Decision, PersonalInfo, RequestAnalysis, Resolution, SupportChatState
-from .tools import ISSUES, MEMORY_NAMESPACE, PROFILE, issue_tracker, list_user_bugs, search_faq
+from .state import Decision, PersonalInfo, RequestAnalysis, Resolution, SupportChatState, SupportContext
+from .tools import (
+    ISSUES,
+    MEMORY_NAMESPACE,
+    PROFILE,
+    create_bug,
+    issue_tracker,
+    list_user_bugs,
+    search_faq,
+)
 
 MAX_QUESTIONS = 3  # follow-up questions per request before giving up
 
@@ -31,9 +46,11 @@ ANALYZE_PROMPT = """You read a customer's support chat request.
 
 list_bugs: true if they ask to see, list or look up their existing bugs, issues, tickets or
   issue IDs (e.g. "what are my bug IDs?", "show my open issues"); otherwise false.
+  Asking about one specific issue ID (e.g. "what about BUG-00007?") is NOT list_bugs.
 bug_id: the issue ID they gave (formats like BUG-00001, bug 1, #1); "" if none.
 description: the problem they describe, in their words; "" if they have not described a
-  problem (greetings like "hi" or "I need help" are not a problem description).
+  problem (greetings like "hi" or "I need help" are not a problem description). A how-to
+  question about the product (e.g. "How do I reset my gateway?") IS a description.
 issue_type: question, bug (broken/erroring), billing, feature (request), or complex.
 Consider the whole REQUEST, including answers to follow-up questions; later lines win."""
 
@@ -56,18 +73,85 @@ Rules:
 - If an ISSUE is given, mention its ID and status.
 - If NOT FOUND names an issue ID, say briefly that it was not found.
 - Use CUSTOMER PROFILE only to personalise the reply (e.g. their name, devices they own).
+- Earlier messages are this chat session's history (possibly summarized). Use them only for
+  continuity (e.g. don't repeat steps already given); the solution still comes from CONTEXT.
 - Be concise and friendly, as in a chat. Use numbered steps for procedures.
 - No subject or signature."""
 
 DECISION_PROMPT = "Did the customer agree to the question? Answer approved true or false."
 
-# --- Models ---
+ISSUE_AGENT_PROMPT = """You manage a customer's support issues (bugs) in the database.
+- To show the customer's bugs, call list_user_bugs. Pass a status filter only if they ask
+  for one (open, in_progress, resolved, closed).
+- To log a new bug, call create_bug right away with the description and issue type you are
+  given. Do NOT ask the customer for permission yourself: the system shows them an approval
+  question before the tool runs. If they reject it, do not try again.
+- Call each tool at most once. After the tool result, reply in one short sentence."""
 
-model = init_chat_model("openrouter:openai/gpt-6-luna")
-request_analyzer = model.with_structured_output(RequestAnalysis)
-resolution_writer = model.with_structured_output(Resolution)
-decision_reader = model.with_structured_output(Decision)
-personal_info_extractor = model.with_structured_output(PersonalInfo)
+# --- Agents ---
+
+MODEL = "openrouter:openai/gpt-6-luna"
+model = init_chat_model(MODEL)
+
+# Long sessions: once the messages sent to an agent pass ~1000 tokens, older ones are
+# replaced by a summary and the 20 most recent are kept as they are.
+summarization = SummarizationMiddleware(model=model, trigger=("tokens", 1000), keep=("messages", 20))
+
+# Each agent needs one model call per run (two if it must retry a malformed structured
+# answer). Anything past 5 means it is looping: stop with an error instead of spending more.
+# run_limit counts per invoke(); the summarization call is not counted.
+call_limit = ModelCallLimitMiddleware(run_limit=5, exit_behavior="error")
+
+
+def structured_agent(schema: type, system_prompt: str):
+    """An agent (no tools) that answers with `schema`; long inputs are summarized first,
+    and a run is stopped after 5 model calls."""
+    return create_agent(
+        model=model,
+        tools=[],
+        system_prompt=system_prompt,
+        response_format=ToolStrategy(schema),
+        middleware=[call_limit, summarization],
+    )
+
+
+def run_agent(agent, messages: list) -> dict:
+    """Invoke an agent and return its structured answer."""
+    return agent.invoke({"messages": messages})["structured_response"]
+
+
+request_analyzer = structured_agent(RequestAnalysis, ANALYZE_PROMPT)
+resolution_writer = structured_agent(Resolution, RESOLUTION_PROMPT)
+decision_reader = structured_agent(Decision, DECISION_PROMPT)
+personal_info_extractor = structured_agent(PersonalInfo, PERSONAL_INFO_PROMPT)
+
+
+def bug_offer_question(*_) -> str:
+    """The question the user sees when create_bug waits for approval."""
+    return (
+        "I couldn't find a solution for this in our knowledge base. Would you like me to "
+        f"create a new bug so our support team can follow up with you by {next_day()}?"
+    )
+
+
+# Issue agent: the only agent that touches the issue table. It lists the user's bugs and
+# creates new ones; create_bug pauses for the user's approval first. Run inside a graph node,
+# it uses the graph's checkpointer, so the pause survives between chat messages.
+issue_agent = create_agent(
+    model=model,
+    tools=[list_user_bugs, create_bug],
+    system_prompt=ISSUE_AGENT_PROMPT,
+    context_schema=SupportContext,
+    middleware=[
+        call_limit,
+        HumanInTheLoopMiddleware(
+            interrupt_on={
+                "create_bug": {"allowed_decisions": ["approve", "reject"], "description": bug_offer_question},
+                "list_user_bugs": False,  # read-only: no approval needed
+            }
+        ),
+    ],
+)
 
 # --- Helpers ---
 
@@ -115,7 +199,6 @@ def read_message(state: SupportChatState) -> dict:
         "created_issue": None,
         "search_results": None,
         "solved": None,
-        "bug_approved": None,
         "listed_bugs": None,
         "response": None,
     }
@@ -135,15 +218,15 @@ def load_memory(state: SupportChatState, runtime: Runtime) -> dict:
 
 def extract_personal_info(state: SupportChatState, runtime: Runtime) -> dict:
     """Pick out new personal information and save it to the long-term store."""
-    info = personal_info_extractor.invoke(
+    info = run_agent(
+        personal_info_extractor,
         [
-            {"role": "system", "content": PERSONAL_INFO_PROMPT},
             {
                 "role": "user",
                 "content": f"KNOWN FACTS:\n{_bullets(state.get('user_profile') or [])}\n\n"
                 f"CUSTOMER MESSAGE:\n{state['message']}",
-            },
-        ]
+            }
+        ],
     )
     facts = info.get("facts", [])
     if facts and (memory := user_memory(runtime)):
@@ -155,12 +238,7 @@ def extract_personal_info(state: SupportChatState, runtime: Runtime) -> dict:
 
 def analyze_request(state: SupportChatState) -> dict:
     """Find the problem and/or bug ID (route_request in agent.py decides what's next)."""
-    request = request_analyzer.invoke(
-        [
-            {"role": "system", "content": ANALYZE_PROMPT},
-            {"role": "user", "content": f"REQUEST:\n{state['request_text']}"},
-        ]
-    )
+    request = run_agent(request_analyzer, [{"role": "user", "content": f"REQUEST:\n{state['request_text']}"}])
     request["bug_id"] = normalize_bug_id(request.get("bug_id", ""))
     return {"request": request}
 
@@ -184,13 +262,6 @@ def ask_user(state: SupportChatState) -> dict:
         "request_text": f"{state['request_text']}\n{answer}",
         "questions_asked": state.get("questions_asked", 0) + 1,
     }
-
-
-def list_bugs(state: SupportChatState) -> dict:
-    """Show the user's existing bug IDs using the list_user_bugs tool."""
-    text = list_user_bugs.invoke({"user_id": state.get("user_id", "")})
-    text += "\n\nGive me a bug ID to see its solution, or describe a new problem."
-    return {"response": text, "listed_bugs": True}
 
 
 def lookup_issue(state: SupportChatState) -> dict:
@@ -223,9 +294,13 @@ def draft_resolution(state: SupportChatState) -> dict:
         if issue
         else "(none)"
     )
-    resolution = resolution_writer.invoke(
+    # The session's conversation so far (summarized by the middleware once it gets long),
+    # then the request with its knowledge base context. The last message is left out: it is
+    # the current request (or the latest answer), already in PROBLEM / request_text.
+    resolution = run_agent(
+        resolution_writer,
         [
-            {"role": "system", "content": RESOLUTION_PROMPT},
+            *state.get("messages", [])[:-1],
             {
                 "role": "user",
                 "content": (
@@ -249,50 +324,48 @@ def draft_resolution(state: SupportChatState) -> dict:
             f"by {next_day()}."
         )
         return {"solved": False, "response": response}
-    return {"solved": False}  # route_resolution sends this to offer_bug
+    return {"solved": False}  # route_resolution sends this to manage_issues (offer a new bug)
 
 
-def offer_bug(state: SupportChatState) -> dict:
-    """No solution found: ask whether to create a bug for a next-day follow-up."""
-    question = (
-        "I couldn't find a solution for this in our knowledge base. Would you like me to "
-        f"create a new bug so our support team can follow up with you by {next_day()}?"
+def manage_issues(state: SupportChatState) -> dict:
+    """Database work through the issue agent: list the user's bugs, or (no solution found)
+    create a new bug. create_bug pauses for the user's approval (HumanInTheLoopMiddleware);
+    handle_message in agent.py turns their yes/no into the approve/reject decision."""
+    request = state.get("request") or {}
+    if request.get("list_bugs"):
+        task = f"The customer asks:\n{state['request_text']}\n\nList their bugs."
+    else:
+        task = (
+            "No solution was found in the knowledge base. Create a bug for this problem.\n"
+            f"Description: {request.get('description') or state['request_text']}\n"
+            f"Issue type: {request.get('issue_type', 'complex')}"
+        )
+    result = issue_agent.invoke(
+        {"messages": [{"role": "user", "content": task}]},
+        context=SupportContext(user_id=state.get("user_id", "")),
     )
-    answer, messages = ask(question)
-    decision = decision_reader.invoke(
-        [
-            {"role": "system", "content": DECISION_PROMPT},
-            {"role": "user", "content": f"QUESTION: {question}\nANSWER: {answer}"},
-        ]
-    )
-    if decision["approved"]:
-        return {"messages": messages, "bug_approved": True}
-    return {
-        "messages": messages,
-        "bug_approved": False,
-        "response": "Okay, I haven't created a bug. Let me know if there's anything else I can help with.",
-    }
 
-
-def create_issue(state: SupportChatState) -> dict:
-    """Insert the new bug (status 'open') into Postgres and return its ID."""
-    request = state["request"]
-    issue = issue_tracker.create_issue(
-        user_id=state.get("user_id", ""),
-        issue_description=request["description"] or state["request_text"],
-        issue_type=request["issue_type"],
-    )
-    response = (
-        f"I've created a new bug for you.\n\n"
-        f"- **Bug ID:** {issue['bug_id']}\n"
-        f"- **Type:** {issue['issue_type']}\n"
-        f"- **Status:** {issue['status']}\n"
-        f"- **Created:** {issue['created_date']:%Y-%m-%d %H:%M}\n\n"
-        f"Our support team will follow up with you by {next_day()}. "
-        f"You can ask about it any time with the bug ID."
-    )
-    issue = {**issue, "created_date": issue["created_date"].isoformat()}
-    return {"created_issue": issue, "response": response}
+    # Build the reply from what the tools actually did.
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    for msg in tool_messages:
+        if msg.name == "list_user_bugs":
+            text = f"{msg.content}\n\nGive me a bug ID to see its solution, or describe a new problem."
+            return {"response": text, "listed_bugs": True}
+        if msg.name == "create_bug" and msg.artifact:
+            issue = msg.artifact
+            response = (
+                f"I've created a new bug for you.\n\n"
+                f"- **Bug ID:** {issue['bug_id']}\n"
+                f"- **Type:** {issue['issue_type']}\n"
+                f"- **Status:** {issue['status']}\n"
+                f"- **Created:** {issue['created_date'][:16].replace('T', ' ')}\n\n"
+                f"Our support team will follow up with you by {next_day()}. "
+                f"You can ask about it any time with the bug ID."
+            )
+            return {"created_issue": issue, "response": response}
+    if any(msg.name == "create_bug" for msg in tool_messages):  # the user rejected it
+        return {"response": "Okay, I haven't created a bug. Let me know if there's anything else I can help with."}
+    return {"response": result["messages"][-1].text}
 
 
 def send_reply(state: SupportChatState) -> dict:

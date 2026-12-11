@@ -2,16 +2,18 @@
 
 Workflow for each request:
 1. Ask the user for their problem or their issue (bug) ID.
-   If they ask to see their bug IDs, list them with the list_user_bugs tool.
-2. Bug ID given: look it up in Postgres. If found, use the stored issue to find the solution.
+   If they ask to see their bug IDs, the issue agent lists them (list_user_bugs tool).
+2. Bug ID given: look it up in the issue table. If found, use the stored issue to find the solution.
    If not found, say so and use the problem description (asking for one if missing).
 3. Search the FAQ knowledge base and reply with the solution.
 4. No solution in the knowledge base:
-   - new problem: ask whether to create a bug for a next-day follow-up; create it on "yes"
-     and return the bug ID.
+   - new problem: the issue agent calls create_bug, which pauses for the user's approval
+     (HumanInTheLoopMiddleware) and, on "yes", creates the bug and returns its ID.
    - existing bug: tell the user the team will follow up on that bug (no duplicate is created).
 
 Questions to the user pause the graph with interrupt(); the user's next message resumes it.
+A create_bug approval is answered the same way: handle_message turns the reply into an
+approve/reject decision.
 
 Memory:
 - Short-term (per session): the checkpointer, one thread per session ID.
@@ -32,6 +34,7 @@ Terminal chat:  python -m uv run python -m customer_support_agent.support_agent
 import uuid
 from typing import Literal
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy
@@ -43,15 +46,15 @@ from .utils.nodes import (
     MAX_QUESTIONS,
     analyze_request,
     ask_user,
-    create_issue,
+    decision_reader,
     draft_resolution,
     extract_personal_info,
     give_up,
-    list_bugs,
     load_memory,
     lookup_issue,
-    offer_bug,
+    manage_issues,
     read_message,
+    run_agent,
     save_memory,
     search_knowledge,
     send_reply,
@@ -65,13 +68,13 @@ from .utils.tools import DB_URI, MEMORY_NAMESPACE
 
 def route_request(
     state: SupportChatState,
-) -> Literal["list_bugs", "lookup_issue", "search_knowledge", "give_up", "ask_user"]:
+) -> Literal["manage_issues", "lookup_issue", "search_knowledge", "give_up", "ask_user"]:
     """After analyze_request: list bugs, look up the bug ID, search, or ask for more."""
     request = state["request"]
     # A bug ID we already know is missing must not send us back to lookup_issue.
     bug_id = request["bug_id"] if request["bug_id"] != state.get("missing_bug_id") else ""
     if request.get("list_bugs"):
-        return "list_bugs"
+        return "manage_issues"  # the issue agent lists them
     if bug_id:
         return "lookup_issue"
     if request["description"]:
@@ -88,16 +91,12 @@ def route_lookup(state: SupportChatState) -> Literal["search_knowledge", "ask_us
     return "ask_user"
 
 
-def route_resolution(state: SupportChatState) -> Literal["send_reply", "offer_bug"]:
-    """After draft_resolution: reply if solved or the bug already exists, else offer a new bug."""
+def route_resolution(state: SupportChatState) -> Literal["send_reply", "manage_issues"]:
+    """After draft_resolution: reply if solved or the bug already exists, else the issue
+    agent offers a new bug."""
     if state.get("solved") or state.get("found_issue"):
         return "send_reply"
-    return "offer_bug"
-
-
-def route_offer(state: SupportChatState) -> Literal["create_issue", "send_reply"]:
-    """After offer_bug: create the bug only if the user agreed."""
-    return "create_issue" if state.get("bug_approved") else "send_reply"
+    return "manage_issues"
 
 
 def build_workflow() -> StateGraph:
@@ -110,13 +109,11 @@ def build_workflow() -> StateGraph:
     workflow.add_node("analyze_request", analyze_request)
     workflow.add_node("give_up", give_up)
     workflow.add_node("ask_user", ask_user)
-    workflow.add_node("list_bugs", list_bugs, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("lookup_issue", lookup_issue, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("search_knowledge", search_knowledge, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("draft_resolution", draft_resolution)
-    workflow.add_node("offer_bug", offer_bug)
-    # No retry policy: a retried INSERT could create the same bug twice.
-    workflow.add_node("create_issue", create_issue)
+    # Issue agent (list / create bugs). No retry policy: a retried run could create the same bug twice.
+    workflow.add_node("manage_issues", manage_issues)
     workflow.add_node("send_reply", send_reply)
     workflow.add_node("save_memory", save_memory)
 
@@ -127,9 +124,8 @@ def build_workflow() -> StateGraph:
     workflow.add_edge("extract_personal_info", "analyze_request")
     workflow.add_edge("ask_user", "analyze_request")  # re-analyze with the user's answer
     workflow.add_edge("give_up", "send_reply")
-    workflow.add_edge("list_bugs", "send_reply")
     workflow.add_edge("search_knowledge", "draft_resolution")
-    workflow.add_edge("create_issue", "send_reply")
+    workflow.add_edge("manage_issues", "send_reply")
     workflow.add_edge("send_reply", "save_memory")
     workflow.add_edge("save_memory", END)
 
@@ -137,7 +133,6 @@ def build_workflow() -> StateGraph:
     workflow.add_conditional_edges("analyze_request", route_request)
     workflow.add_conditional_edges("lookup_issue", route_lookup)
     workflow.add_conditional_edges("draft_resolution", route_resolution)
-    workflow.add_conditional_edges("offer_bug", route_offer)
     return workflow
 
 
@@ -153,30 +148,71 @@ def session_config(session_id: str, user_id: str) -> dict:
     return {"configurable": {"thread_id": session_id}, "metadata": {"user_id": user_id}}
 
 
+def is_approval(value: dict) -> bool:
+    """True for a HumanInTheLoopMiddleware request (create_bug waiting for approval)."""
+    return "action_requests" in value
+
+
+def interrupt_question(value: dict) -> str:
+    """The text to show for an interrupt: a node's ask() question or a tool approval request."""
+    if is_approval(value):
+        return approval_request(value)["description"]
+    return value["question"]
+
+
 def pending_question(app, session_id: str, user_id: str) -> str | None:
     """The question the agent is waiting on in this session, if any."""
     snapshot = app.get_state(session_config(session_id, user_id))
-    return snapshot.interrupts[0].value["question"] if snapshot.interrupts else None
+    return interrupt_question(snapshot.interrupts[0].value) if snapshot.interrupts else None
 
 
-def handle_message(app, session_id: str, user_id: str, message: str) -> dict:
+def approval_request(value: dict) -> dict:
+    """The tool call waiting for approval: {"name": ..., "args": {...}, "description": ...}."""
+    return value["action_requests"][0]
+
+
+def handle_message(
+    app, session_id: str, user_id: str, message: str, decision: str | None = None
+) -> dict:
     """Send one user message. If the agent asked a question, the message answers it;
     otherwise it starts a new request. Long-term memory is handled inside the graph
     (compile it with store=...).
+
+    For a create_bug approval, pass decision="approve" or "reject" (e.g. from buttons);
+    without it, the message text is read as yes/no.
 
     Returns the graph result: result["__interrupt__"] holds a new question, else
     result["response"] is the reply.
     """
     config = session_config(session_id, user_id)
-    if pending_question(app, session_id, user_id):
-        return app.invoke(Command(resume=message), config)
-    return app.invoke({"message": message, "user_id": user_id}, config)
+    snapshot = app.get_state(config)
+    if not snapshot.interrupts:
+        return app.invoke({"message": message, "user_id": user_id}, config)
+
+    value = snapshot.interrupts[0].value
+    if not is_approval(value):
+        return app.invoke(Command(resume=message), config)  # answer to ask()
+
+    # create_bug is waiting for approval: read the free-text reply as yes/no and resume the
+    # issue agent with the matching decision. The question and answer go into the chat history.
+    question = interrupt_question(value)
+    if decision is None:
+        read = run_agent(decision_reader, [{"role": "user", "content": f"QUESTION: {question}\nANSWER: {message}"}])
+        decision = "approve" if read["approved"] else "reject"
+    answer = {"type": "approve"} if decision == "approve" else {"type": "reject", "message": message}
+    return app.invoke(
+        Command(
+            resume={"decisions": [answer]},
+            update={"messages": [AIMessage(question), HumanMessage(message)]},
+        ),
+        config,
+    )
 
 
 def reply_text(result: dict) -> str:
     """The agent's question or reply from a graph result."""
     if "__interrupt__" in result:
-        return result["__interrupt__"][0].value["question"]
+        return interrupt_question(result["__interrupt__"][0].value)
     return result["response"]
 
 

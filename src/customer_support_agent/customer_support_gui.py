@@ -20,7 +20,14 @@ from psycopg.rows import dict_row
 
 from customer_support_agent.auth_client import log_out, require_login
 from customer_support_agent.longtermmemory import LongTermMemory
-from customer_support_agent.support_agent.agent import handle_message, session_config, workflow
+from customer_support_agent.support_agent.agent import (
+    approval_request,
+    handle_message,
+    interrupt_question,
+    is_approval,
+    session_config,
+    workflow,
+)
 from customer_support_agent.support_agent.utils.nodes import GREETING
 from customer_support_agent.support_agent.utils.tools import (
     DB_URI,
@@ -33,6 +40,7 @@ from customer_support_agent.support_agent.utils.tools import (
 st.set_page_config(page_title="LIGHTIFY support chat", page_icon=":material/support_agent:")
 
 MAX_SESSIONS = 15
+ARG_LABELS = {"issue_description": "Description", "issue_type": "Type"}  # create_bug args on the approval card
 
 
 # Streamlit reruns this script on every interaction, so open the Postgres
@@ -162,9 +170,30 @@ for msg in snapshot.values.get("messages", []):
             st.caption(meta)
 
 # A question the agent is waiting on (the graph is paused); the next message answers it.
+decision = None
 if snapshot.interrupts:
+    value = snapshot.interrupts[0].value
     with st.chat_message("assistant"):
-        st.markdown(snapshot.interrupts[0].value["question"])
+        st.markdown(interrupt_question(value))
+        # Human-in-the-loop: the issue agent's create_bug call is paused until approved.
+        if is_approval(value):
+            request = approval_request(value)
+            with st.container(border=True):
+                st.markdown(f":material/approval: **Approval needed** · tool `{request['name']}`")
+                st.markdown(
+                    "\n".join(f"- **{ARG_LABELS.get(k, k)}:** {v}" for k, v in request["args"].items())
+                )
+                with st.container(horizontal=True):
+                    if st.button("Approve", icon=":material/check:", type="primary"):
+                        decision = "approve"
+                    if st.button("Reject", icon=":material/close:"):
+                        decision = "reject"
+                st.caption("Or reply yes / no in the chat.")
+
+if decision:
+    with st.chat_message("assistant"), st.spinner("Working on it..."):
+        handle_message(app, session_id, user_id, decision.capitalize(), decision=decision)
+    st.rerun()
 
 if message := st.chat_input("Type your message...", submit_mode="disable"):
     with st.chat_message("user"):

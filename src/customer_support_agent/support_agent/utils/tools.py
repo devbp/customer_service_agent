@@ -4,10 +4,13 @@ the FAQ knowledge base (Chroma) and long-term memory settings."""
 import os
 
 from dotenv import load_dotenv
+from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
 from customer_support_agent.chroma_knowledge_base import ChromaFAQKnowledgeBase
 from customer_support_agent.issue_tracker import IssueTracker
+
+from .state import IssueType, SupportContext
 
 load_dotenv()
 # Set in .env, e.g. postgresql://postgres:<password>@localhost:5432/postgres?sslmode=disable
@@ -28,15 +31,17 @@ faq_kb = ChromaFAQKnowledgeBase()
 faq_kb.ensure_built()  # embeds the PDF only if the collection is empty
 
 
+# --- Issue agent tools (the user ID comes from the run context, not from the model) ---
+
+
 @tool
-def list_user_bugs(user_id: str, status: str = "") -> str:
-    """List the bug IDs a user has in the support_issues table, newest first.
+def list_user_bugs(runtime: ToolRuntime[SupportContext], status: str = "") -> str:
+    """List the customer's bugs in the support_issues table, newest first.
 
     Args:
-        user_id: The customer's user ID.
         status: Optional filter: open, in_progress, resolved or closed. Empty for all.
     """
-    issues = issue_tracker.list_issues(user_id, status=status or None)
+    issues = issue_tracker.list_issues(runtime.context.user_id, status=status or None)
     if not issues:
         return "You don't have any bugs on record yet."
     lines = [
@@ -45,6 +50,20 @@ def list_user_bugs(user_id: str, status: str = "") -> str:
         for i in issues
     ]
     return f"You have {len(issues)} bug(s) on record:\n\n" + "\n".join(lines)
+
+
+@tool(response_format="content_and_artifact")
+def create_bug(runtime: ToolRuntime[SupportContext], issue_description: str, issue_type: IssueType) -> tuple[str, dict]:
+    """Create a new bug (status open) for the customer in the support_issues table.
+    The customer must approve this before it runs.
+
+    Args:
+        issue_description: The customer's problem, in their words.
+        issue_type: question, bug, billing, feature or complex.
+    """
+    issue = issue_tracker.create_issue(runtime.context.user_id, issue_description, issue_type)
+    issue = {**issue, "created_date": issue["created_date"].isoformat()}
+    return f"Created {issue['bug_id']} (status {issue['status']}).", issue
 
 
 @tool
