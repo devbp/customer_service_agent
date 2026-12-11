@@ -1,0 +1,176 @@
+"""Simple chat GUI for the LIGHTIFY customer support agent.
+
+- Message history: one checkpointer thread per session (session ID), read back from Postgres.
+- Long-term memory: user ID, personal information and past issues, kept across sessions.
+
+Login goes through the auth API (auth_api.py), which must be running:
+    python -m uv run uvicorn customer_support_agent.auth_api:app --port 8000
+
+Run with:
+    python -m uv run streamlit run src/customer_support_agent/customer_support_gui.py
+"""
+
+from uuid import uuid4
+
+import streamlit as st
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg import Connection
+from psycopg.rows import dict_row
+
+from customer_support_agent.support_agent import (
+    DB_URI,
+    GREETING,
+    ISSUES,
+    MEMORY_NAMESPACE,
+    PROFILE,
+    handle_message,
+    issue_tracker,
+    session_config,
+    workflow,
+)
+from customer_support_agent.auth_client import log_out, require_login
+from customer_support_agent.longtermmemory import LongTermMemory
+
+st.set_page_config(page_title="LIGHTIFY support chat", page_icon=":material/support_agent:")
+
+MAX_SESSIONS = 15
+
+
+# Streamlit reruns this script on every interaction, so open the Postgres
+# connections once and reuse them.
+@st.cache_resource
+def get_memory() -> LongTermMemory:
+    return LongTermMemory(namespace=MEMORY_NAMESPACE).__enter__()  # also creates the store tables
+
+
+@st.cache_resource
+def get_app():
+    conn = Connection.connect(DB_URI, autocommit=True, prepare_threshold=0, row_factory=dict_row)
+    checkpointer = PostgresSaver(conn)
+    checkpointer.setup()
+    # checkpointer: per-session history; store: per-user long-term memory, read inside the nodes.
+    return workflow.compile(checkpointer=checkpointer, store=get_memory().store)
+
+
+memory = get_memory()  # the sidebar still reads it directly to display profile and issues
+app = get_app()
+
+
+def new_session() -> None:
+    st.session_state.session_id = f"session-{uuid4()}"
+
+
+def open_session(session_id: str) -> None:
+    st.session_state.session_id = session_id
+
+
+def user_sessions(user_id: str) -> list[str]:
+    """The user's session IDs in the checkpointer, most recently active first."""
+    session_ids: list[str] = []
+    for checkpoint in app.checkpointer.list(None, filter={"user_id": user_id}):
+        session_id = checkpoint.config["configurable"]["thread_id"]
+        if session_id not in session_ids:
+            session_ids.append(session_id)
+            if len(session_ids) == MAX_SESSIONS:
+                break
+    return session_ids
+
+
+def session_messages(session_id: str, user_id: str) -> list:
+    return app.get_state(session_config(session_id, user_id)).values.get("messages", [])
+
+
+def describe(message: AIMessage) -> str:
+    """One-line summary of how the agent handled the message."""
+    meta = message.response_metadata or {}
+    if not meta.get("outcome"):
+        return ""  # follow-up questions carry no metadata
+    parts = [meta["outcome"]]
+    if meta.get("bug_id"):
+        parts.append(meta["bug_id"])
+    if meta.get("sources"):
+        parts.append("sources: " + ", ".join(meta["sources"]))
+    return " · ".join(parts)
+
+
+# --- Login through the auth API; the username is the user ID everywhere below ---
+user_id = require_login(title=":material/support_agent: LIGHTIFY support chat")
+if st.session_state.get("user_id") != user_id:
+    # First run after logging in: start a new session for this user.
+    st.session_state.user_id = user_id
+    new_session()
+
+session_id = st.session_state.session_id
+config = session_config(session_id, user_id)
+
+# --- Sidebar: user, sessions, long-term memory ---
+with st.sidebar:
+    st.header("Customer")
+    st.markdown(f"Signed in as **{user_id}**")
+    st.button("Log out", icon=":material/logout:", width="stretch", on_click=log_out)
+    st.button("New session", icon=":material/edit_square:", width="stretch", on_click=new_session)
+    st.caption(f"Session ID: `{session_id}`")
+
+    st.subheader("Sessions")
+    with st.container(gap=None):
+        sessions = user_sessions(user_id)
+        for past_id in sessions:
+            first = next((m for m in session_messages(past_id, user_id) if isinstance(m, HumanMessage)), None)
+            label = first.text[:40] if first else "(empty session)"
+            st.button(
+                f"**{label}**" if past_id == session_id else label,
+                type="tertiary",
+                wrap=False,
+                key=f"session_{past_id}",
+                on_click=open_session,
+                args=(past_id,),
+            )
+        if not sessions:
+            st.caption("No saved sessions yet.")
+
+    st.subheader("Personal information")
+    profile = memory.get(user_id, PROFILE)
+    st.markdown("\n".join(f"- {fact}" for fact in profile) or "_Nothing saved yet._")
+
+    st.subheader("Tickets")
+    tickets = issue_tracker.list_issues(user_id, limit=10)
+    st.markdown(
+        "\n".join(
+            f"- **{t['bug_id']}** · {t['issue_type']} · :blue-badge[{t['status']}] · "
+            f"{t['created_date']:%Y-%m-%d}  \n  {t['issue_description'].split(chr(10))[0]}"
+            for t in tickets
+        )
+        or "_No issues yet. Ask the agent to create one._"
+    )
+
+    st.subheader("Issue history")
+    issues = memory.get(user_id, ISSUES)
+    st.markdown("\n".join(f"- {issue}" for issue in reversed(issues[-10:])) or "_No issues yet._")
+
+# --- Main pane: this session's history, read from the checkpointer ---
+st.title(":material/support_agent: LIGHTIFY support chat")
+
+# Every session opens by asking what the user wants (shown, not stored).
+with st.chat_message("assistant"):
+    st.markdown(GREETING)
+
+snapshot = app.get_state(config)
+for msg in snapshot.values.get("messages", []):
+    role = "user" if isinstance(msg, HumanMessage) else "assistant"
+    with st.chat_message(role):
+        st.markdown(msg.text)
+        if isinstance(msg, AIMessage) and (meta := describe(msg)):
+            st.caption(meta)
+
+# A question the agent is waiting on (the graph is paused); the next message answers it.
+if snapshot.interrupts:
+    with st.chat_message("assistant"):
+        st.markdown(snapshot.interrupts[0].value["question"])
+
+if message := st.chat_input("Type your message...", submit_mode="disable"):
+    with st.chat_message("user"):
+        st.markdown(message)
+    with st.chat_message("assistant"), st.spinner("Working on it..."):
+        handle_message(app, session_id, user_id, message)
+    st.rerun()  # redraw from the checkpointer and refresh the sidebar
