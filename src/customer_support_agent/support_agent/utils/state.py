@@ -53,5 +53,6 @@ class SupportChatState(TypedDict):
     created_issue: dict | None  # new issue row inserted into Postgres
     search_results: list[str] | None  # knowledge base passages
     solved: bool | None  # whether the knowledge base had a solution
+    bug_approved: bool | None  # the user's answer to "create a new bug?"
     listed_bugs: bool | None  # the user's bug list was shown
     response: str | None

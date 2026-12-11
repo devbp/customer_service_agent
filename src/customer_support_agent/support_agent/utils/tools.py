@@ -1,4 +1,4 @@
-"""Tools and shared resources for the support agent graph: the issue tracker (Postgres),
+"""Tools and shared resources for the support agent graph: the issue tracker (Supabase Postgres),
 the FAQ knowledge base (Chroma) and long-term memory settings."""
 
 import os
@@ -18,8 +18,9 @@ MEMORY_NAMESPACE = "customer_support"
 PROFILE = "profile"
 ISSUES = "issues"
 
-# Issues live in the support_issues table in Postgres.
-issue_tracker = IssueTracker(DB_URI)
+# Issues live in the support_issues table in Supabase Postgres (SUPABASE_DB_URL);
+# checkpoints and long-term memory stay in the local DATABASE_URL.
+issue_tracker = IssueTracker()
 issue_tracker.setup()
 
 # Lightify FAQ vectors in ./chroma_db. The model loads on first use.

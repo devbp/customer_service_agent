@@ -18,19 +18,17 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import Connection
 from psycopg.rows import dict_row
 
-from customer_support_agent.support_agent import (
+from customer_support_agent.auth_client import log_out, require_login
+from customer_support_agent.longtermmemory import LongTermMemory
+from customer_support_agent.support_agent.agent import handle_message, session_config, workflow
+from customer_support_agent.support_agent.utils.nodes import GREETING
+from customer_support_agent.support_agent.utils.tools import (
     DB_URI,
-    GREETING,
     ISSUES,
     MEMORY_NAMESPACE,
     PROFILE,
-    handle_message,
     issue_tracker,
-    session_config,
-    workflow,
 )
-from customer_support_agent.auth_client import log_out, require_login
-from customer_support_agent.longtermmemory import LongTermMemory
 
 st.set_page_config(page_title="LIGHTIFY support chat", page_icon=":material/support_agent:")
 

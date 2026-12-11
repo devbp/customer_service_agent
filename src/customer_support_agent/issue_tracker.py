@@ -1,4 +1,4 @@
-"""Support issues (tickets) stored in a Postgres table."""
+"""Support issues (tickets) stored in the `support_issues` table in Supabase Postgres."""
 
 import os
 from typing import Literal
@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS support_issues (
 );
 CREATE INDEX IF NOT EXISTS support_issues_user_created_idx
     ON support_issues (user_id, created_date DESC);
+-- Supabase exposes the public schema through its Data API. Only this backend
+-- (connecting as the table owner) may touch tickets: RLS on with no policies,
+-- and no grants for the API roles.
+ALTER TABLE support_issues ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON support_issues FROM anon, authenticated;
 """
 
 COLUMNS = "bug_id, user_id, issue_description, issue_type, status, created_date"
@@ -44,10 +49,15 @@ class IssueTracker:
     """
 
     def __init__(self, db_uri: str | None = None):
-        self.db_uri = db_uri or os.environ["DATABASE_URL"]
+        # The tickets live in Supabase Postgres (connection string from the Supabase
+        # dashboard: Connect > Session pooler).
+        self.db_uri = db_uri or os.environ.get("SUPABASE_DB_URL", "")
+        if not self.db_uri:
+            raise RuntimeError("Set SUPABASE_DB_URL in .env to the Supabase Postgres connection string.")
 
     def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(self.db_uri, autocommit=True, row_factory=dict_row)
+        # prepare_threshold=None: Supabase's pooler (transaction mode) cannot use prepared statements.
+        return psycopg.connect(self.db_uri, autocommit=True, row_factory=dict_row, prepare_threshold=None)
 
     def setup(self) -> None:
         """Create the table and index if they do not exist."""

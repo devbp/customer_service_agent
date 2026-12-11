@@ -5,7 +5,6 @@ Chroma persists to a folder on disk.
 
 Build it (only if empty):  python -m uv run python -m customer_support_agent.chroma_knowledge_base
 Force a rebuild:           ... -m customer_support_agent.chroma_knowledge_base --rebuild
-(Use -m: running the file directly lets customer_support_agent.py shadow the package.)
 Then search it:            ChromaFAQKnowledgeBase().search("How do I reset my gateway?")
 """
 

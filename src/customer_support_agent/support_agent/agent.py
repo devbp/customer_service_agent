@@ -30,6 +30,7 @@ Terminal chat:  python -m uv run python -m customer_support_agent.support_agent
 """
 
 import uuid
+from typing import Literal
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
@@ -39,11 +40,13 @@ from customer_support_agent.longtermmemory import LongTermMemory
 
 from .utils.nodes import (
     GREETING,
+    MAX_QUESTIONS,
     analyze_request,
     ask_user,
     create_issue,
     draft_resolution,
     extract_personal_info,
+    give_up,
     list_bugs,
     load_memory,
     lookup_issue,
@@ -57,6 +60,46 @@ from .utils.state import SupportChatState
 from .utils.tools import DB_URI, MEMORY_NAMESPACE
 
 
+# --- Routers: read the state a node just wrote and name the next node ---
+
+
+def route_request(
+    state: SupportChatState,
+) -> Literal["list_bugs", "lookup_issue", "search_knowledge", "give_up", "ask_user"]:
+    """After analyze_request: list bugs, look up the bug ID, search, or ask for more."""
+    request = state["request"]
+    # A bug ID we already know is missing must not send us back to lookup_issue.
+    bug_id = request["bug_id"] if request["bug_id"] != state.get("missing_bug_id") else ""
+    if request.get("list_bugs"):
+        return "list_bugs"
+    if bug_id:
+        return "lookup_issue"
+    if request["description"]:
+        return "search_knowledge"
+    if state.get("questions_asked", 0) >= MAX_QUESTIONS:
+        return "give_up"
+    return "ask_user"
+
+
+def route_lookup(state: SupportChatState) -> Literal["search_knowledge", "ask_user"]:
+    """After lookup_issue: search if we have the issue or a description, else ask for one."""
+    if state.get("found_issue") or state["request"]["description"]:
+        return "search_knowledge"
+    return "ask_user"
+
+
+def route_resolution(state: SupportChatState) -> Literal["send_reply", "offer_bug"]:
+    """After draft_resolution: reply if solved or the bug already exists, else offer a new bug."""
+    if state.get("solved") or state.get("found_issue"):
+        return "send_reply"
+    return "offer_bug"
+
+
+def route_offer(state: SupportChatState) -> Literal["create_issue", "send_reply"]:
+    """After offer_bug: create the bug only if the user agreed."""
+    return "create_issue" if state.get("bug_approved") else "send_reply"
+
+
 def build_workflow() -> StateGraph:
     """Wire the nodes into the support workflow (uncompiled)."""
     workflow = StateGraph(SupportChatState)
@@ -65,6 +108,7 @@ def build_workflow() -> StateGraph:
     workflow.add_node("load_memory", load_memory)
     workflow.add_node("extract_personal_info", extract_personal_info)
     workflow.add_node("analyze_request", analyze_request)
+    workflow.add_node("give_up", give_up)
     workflow.add_node("ask_user", ask_user)
     workflow.add_node("list_bugs", list_bugs, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("lookup_issue", lookup_issue, retry_policy=RetryPolicy(max_attempts=3))
@@ -76,13 +120,24 @@ def build_workflow() -> StateGraph:
     workflow.add_node("send_reply", send_reply)
     workflow.add_node("save_memory", save_memory)
 
-    # Fixed edges; the rest of the routing is done by the nodes with Command(goto=...).
+    # Fixed edges
     workflow.add_edge(START, "read_message")
     workflow.add_edge("read_message", "load_memory")
     workflow.add_edge("load_memory", "extract_personal_info")
     workflow.add_edge("extract_personal_info", "analyze_request")
+    workflow.add_edge("ask_user", "analyze_request")  # re-analyze with the user's answer
+    workflow.add_edge("give_up", "send_reply")
+    workflow.add_edge("list_bugs", "send_reply")
+    workflow.add_edge("search_knowledge", "draft_resolution")
+    workflow.add_edge("create_issue", "send_reply")
     workflow.add_edge("send_reply", "save_memory")
     workflow.add_edge("save_memory", END)
+
+    # Conditional edges: the router reads the state and returns the next node's name.
+    workflow.add_conditional_edges("analyze_request", route_request)
+    workflow.add_conditional_edges("lookup_issue", route_lookup)
+    workflow.add_conditional_edges("draft_resolution", route_resolution)
+    workflow.add_conditional_edges("offer_bug", route_offer)
     return workflow
 
 

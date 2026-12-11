@@ -2,12 +2,11 @@
 
 import re
 from datetime import date, timedelta
-from typing import Literal
 
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.runtime import Runtime
-from langgraph.types import Command, interrupt
+from langgraph.types import interrupt
 
 from customer_support_agent.longtermmemory import LongTermMemory
 
@@ -116,6 +115,7 @@ def read_message(state: SupportChatState) -> dict:
         "created_issue": None,
         "search_results": None,
         "solved": None,
+        "bug_approved": None,
         "listed_bugs": None,
         "response": None,
     }
@@ -153,10 +153,8 @@ def extract_personal_info(state: SupportChatState, runtime: Runtime) -> dict:
     return {"personal_facts": facts, "user_profile": (state.get("user_profile") or []) + facts}
 
 
-def analyze_request(
-    state: SupportChatState,
-) -> Command[Literal["ask_user", "list_bugs", "lookup_issue", "search_knowledge", "send_reply"]]:
-    """Find the problem and/or bug ID; ask for them if neither is given."""
+def analyze_request(state: SupportChatState) -> dict:
+    """Find the problem and/or bug ID (route_request in agent.py decides what's next)."""
     request = request_analyzer.invoke(
         [
             {"role": "system", "content": ANALYZE_PROMPT},
@@ -164,27 +162,16 @@ def analyze_request(
         ]
     )
     request["bug_id"] = normalize_bug_id(request.get("bug_id", ""))
-    update: dict = {"request": request}
-
-    # A bug ID we already know is missing must not send us back to lookup_issue.
-    bug_id = request["bug_id"] if request["bug_id"] != state.get("missing_bug_id") else ""
-
-    if request.get("list_bugs"):
-        goto = "list_bugs"
-    elif bug_id:
-        goto = "lookup_issue"
-    elif request["description"]:
-        goto = "search_knowledge"
-    elif state.get("questions_asked", 0) >= MAX_QUESTIONS:
-        update["response"] = NOTHING_TO_GO_ON
-        goto = "send_reply"
-    else:
-        goto = "ask_user"
-    return Command(update=update, goto=goto)
+    return {"request": request}
 
 
-def ask_user(state: SupportChatState) -> Command[Literal["analyze_request"]]:
-    """Ask for the problem or bug ID, then re-analyze with the answer."""
+def give_up(state: SupportChatState) -> dict:
+    """Too many follow-up questions without a problem or bug ID."""
+    return {"response": NOTHING_TO_GO_ON}
+
+
+def ask_user(state: SupportChatState) -> dict:
+    """Ask for the problem or bug ID; the answer is re-analyzed."""
     missing = state.get("missing_bug_id")
     question = (
         f"I couldn't find issue {missing} in your issues. Please describe the problem so I can help."
@@ -192,36 +179,30 @@ def ask_user(state: SupportChatState) -> Command[Literal["analyze_request"]]:
         else ASK_PROBLEM
     )
     answer, messages = ask(question)
-    return Command(
-        update={
-            "messages": messages,
-            "request_text": f"{state['request_text']}\n{answer}",
-            "questions_asked": state.get("questions_asked", 0) + 1,
-        },
-        goto="analyze_request",
-    )
+    return {
+        "messages": messages,
+        "request_text": f"{state['request_text']}\n{answer}",
+        "questions_asked": state.get("questions_asked", 0) + 1,
+    }
 
 
-def list_bugs(state: SupportChatState) -> Command[Literal["send_reply"]]:
+def list_bugs(state: SupportChatState) -> dict:
     """Show the user's existing bug IDs using the list_user_bugs tool."""
     text = list_user_bugs.invoke({"user_id": state.get("user_id", "")})
     text += "\n\nGive me a bug ID to see its solution, or describe a new problem."
-    return Command(update={"response": text, "listed_bugs": True}, goto="send_reply")
+    return {"response": text, "listed_bugs": True}
 
 
-def lookup_issue(state: SupportChatState) -> Command[Literal["search_knowledge", "ask_user"]]:
-    """Find the bug ID in Postgres (the user's own issues only)."""
+def lookup_issue(state: SupportChatState) -> dict:
+    """Find the bug ID in the issue table (the user's own issues only)."""
     request = state["request"]
     issue = issue_tracker.get_issue(request["bug_id"], user_id=state.get("user_id", ""))
     if issue:
-        issue = {**issue, "created_date": issue["created_date"].isoformat()}
-        return Command(update={"found_issue": issue}, goto="search_knowledge")
-    # Not found: carry on with the problem description, or ask for one.
-    update = {"missing_bug_id": request["bug_id"]}
-    return Command(update=update, goto="search_knowledge" if request["description"] else "ask_user")
+        return {"found_issue": {**issue, "created_date": issue["created_date"].isoformat()}}
+    return {"missing_bug_id": request["bug_id"]}
 
 
-def search_knowledge(state: SupportChatState) -> Command[Literal["draft_resolution"]]:
+def search_knowledge(state: SupportChatState) -> dict:
     """Search the Lightify FAQ knowledge base for the problem using the search_faq tool."""
     issue = state.get("found_issue")
     request = state.get("request") or {}
@@ -229,10 +210,10 @@ def search_knowledge(state: SupportChatState) -> Command[Literal["draft_resoluti
         part for part in (issue["issue_description"] if issue else "", request.get("description", "")) if part
     ) or state["request_text"]
     results = search_faq.invoke({"query": query, "k": 4})
-    return Command(update={"search_results": results}, goto="draft_resolution")
+    return {"search_results": results}
 
 
-def draft_resolution(state: SupportChatState) -> Command[Literal["send_reply", "offer_bug"]]:
+def draft_resolution(state: SupportChatState) -> dict:
     """Write the solution from the knowledge base, and report whether it actually has one."""
     issue = state.get("found_issue")
     request = state.get("request") or {}
@@ -259,7 +240,7 @@ def draft_resolution(state: SupportChatState) -> Command[Literal["send_reply", "
     )
 
     if resolution["solved"]:
-        return Command(update={"solved": True, "response": resolution["reply"]}, goto="send_reply")
+        return {"solved": True, "response": resolution["reply"]}
     if issue:
         # The bug is already logged; no duplicate. The team follows up on it.
         response = (
@@ -267,11 +248,11 @@ def draft_resolution(state: SupportChatState) -> Command[Literal["send_reply", "
             f"The issue is **{issue['status']}**, and our support team will follow up with you "
             f"by {next_day()}."
         )
-        return Command(update={"solved": False, "response": response}, goto="send_reply")
-    return Command(update={"solved": False}, goto="offer_bug")
+        return {"solved": False, "response": response}
+    return {"solved": False}  # route_resolution sends this to offer_bug
 
 
-def offer_bug(state: SupportChatState) -> Command[Literal["create_issue", "send_reply"]]:
+def offer_bug(state: SupportChatState) -> dict:
     """No solution found: ask whether to create a bug for a next-day follow-up."""
     question = (
         "I couldn't find a solution for this in our knowledge base. Would you like me to "
@@ -285,17 +266,15 @@ def offer_bug(state: SupportChatState) -> Command[Literal["create_issue", "send_
         ]
     )
     if decision["approved"]:
-        return Command(update={"messages": messages}, goto="create_issue")
-    return Command(
-        update={
-            "messages": messages,
-            "response": "Okay, I haven't created a bug. Let me know if there's anything else I can help with.",
-        },
-        goto="send_reply",
-    )
+        return {"messages": messages, "bug_approved": True}
+    return {
+        "messages": messages,
+        "bug_approved": False,
+        "response": "Okay, I haven't created a bug. Let me know if there's anything else I can help with.",
+    }
 
 
-def create_issue(state: SupportChatState) -> Command[Literal["send_reply"]]:
+def create_issue(state: SupportChatState) -> dict:
     """Insert the new bug (status 'open') into Postgres and return its ID."""
     request = state["request"]
     issue = issue_tracker.create_issue(
@@ -313,7 +292,7 @@ def create_issue(state: SupportChatState) -> Command[Literal["send_reply"]]:
         f"You can ask about it any time with the bug ID."
     )
     issue = {**issue, "created_date": issue["created_date"].isoformat()}
-    return Command(update={"created_issue": issue, "response": response}, goto="send_reply")
+    return {"created_issue": issue, "response": response}
 
 
 def send_reply(state: SupportChatState) -> dict:
