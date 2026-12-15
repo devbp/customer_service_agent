@@ -1,18 +1,29 @@
-"""Re-ranker for knowledge base search, using Qwen/Qwen3-Reranker-0.6B.
+"""Re-rankers for knowledge base search. Both have rerank(query, docs) -> [(doc, score)], best first.
 
-Qwen3-Reranker is a small instruction-tuned LM: for each (query, passage) pair it is asked
-whether the passage answers the query, and the relevance score is its probability of
-answering "yes" (0-1). This follows the scoring recipe from the model card.
+- Qwen3Reranker (local): Qwen/Qwen3-Reranker-0.6B on this computer. For each (query, passage)
+  pair it is asked whether the passage answers the query; the score is its probability of
+  answering "yes" (0-1), following the model card's recipe.
+- LLMReranker (online): a chat model on OpenRouter reads the question and all candidate
+  passages in one call and gives each a 0-1 relevance score. (OpenRouter's dedicated rerank
+  models are blocked by this workspace's guardrails.)
 
-    reranker = Qwen3Reranker()
+    reranker = Qwen3Reranker()          # or LLMReranker()
     reranker.rerank("How do I reset my gateway?", docs)  # [(doc, score), ...] best first
 """
 
+import logging
+
 from langchain_core.documents import Document
+from pydantic import BaseModel, Field
+
+from customer_support_agent.branding import about_product
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_RERANK_MODEL = "Qwen/Qwen3-Reranker-0.6B"
+ONLINE_RERANK_MODEL = "openrouter:openai/gpt-6-luna"
 DEFAULT_INSTRUCTION = (
-    "Given a customer's support question about LIGHTIFY smart lighting, judge whether the "
+    f"Given a customer's support question{about_product()}, judge whether the "
     "FAQ passage contains the answer"
 )
 
@@ -78,3 +89,54 @@ class Qwen3Reranker:
             chunk = docs[start : start + self.batch_size]
             scores += self._scores(query, [d.page_content for d in chunk])
         return sorted(zip(docs, scores), key=lambda pair: pair[1], reverse=True)
+
+
+class PassageScore(BaseModel):
+    index: int = Field(description="The passage number, as given.")
+    score: float = Field(ge=0, le=1, description="How well the passage answers the question, 0-1.")
+
+
+class PassageScores(BaseModel):
+    scores: list[PassageScore] = Field(description="One score for every passage.")
+
+
+LLM_RERANK_PROMPT = f"""You rank knowledge base passages for a customer support question{about_product()}.
+Score every passage from 0 to 1 by how well it answers the question:
+1 = answers it directly, 0.5 = related but only partly answers it, 0 = does not help.
+Judge only by the passage text. Return a score for every passage number."""
+
+
+class LLMReranker:
+    """Scores all passages in one call to a chat model on OpenRouter. If the call fails, the
+    vector search order is kept (scores count down from 1), so search still works."""
+
+    def __init__(self, model: str = ONLINE_RERANK_MODEL, max_chars: int = 1500):
+        self.model_name = model
+        self.max_chars = max_chars
+        self._model = None
+
+    def _load(self):
+        if self._model is None:
+            from langchain.chat_models import init_chat_model
+
+            self._model = init_chat_model(self.model_name).with_structured_output(PassageScores)
+        return self._model
+
+    def rerank(self, query: str, docs: list[Document]) -> list[tuple[Document, float]]:
+        passages = "\n\n".join(f"[{i}]\n{d.page_content[: self.max_chars]}" for i, d in enumerate(docs))
+        try:
+            result: PassageScores = self._load().invoke(
+                [
+                    {"role": "system", "content": LLM_RERANK_PROMPT},
+                    {"role": "user", "content": f"QUESTION:\n{query}\n\nPASSAGES:\n{passages}"},
+                ]
+            )
+            by_index = {s.index: s.score for s in result.scores}
+        except Exception:
+            logger.exception("Online re-ranking failed; keeping the vector search order")
+            by_index = {}
+        if not by_index:
+            return [(d, 1 - i / len(docs)) for i, d in enumerate(docs)]
+        scored = [(d, by_index.get(i, 0.0)) for i, d in enumerate(docs)]
+        # Stable sort: ties keep the vector search order.
+        return sorted(scored, key=lambda pair: pair[1], reverse=True)

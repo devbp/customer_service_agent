@@ -16,6 +16,7 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMes
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
+from customer_support_agent.branding import for_product
 from customer_support_agent.longtermmemory import LongTermMemory
 
 from .state import Decision, PersonalInfo, RequestAnalysis, Resolution, SupportChatState, SupportContext
@@ -57,12 +58,12 @@ Consider the whole REQUEST, including answers to follow-up questions; later line
 
 PERSONAL_INFO_PROMPT = """Extract personal information the customer states about themselves
 in their message: name, email, phone, location, devices or products they own, setup details,
-preferences. Write each as a short third-person fact, e.g. "Name is Anna", "Owns 6 LIGHTIFY bulbs".
+preferences. Write each as a short third-person fact, e.g. "Name is Anna", "Owns 2 of the products".
 
 Return only NEW facts that are not already in KNOWN FACTS. Do not include the problem they are
 reporting, guesses, or anything they did not say. Return an empty list if there is nothing new."""
 
-RESOLUTION_PROMPT = """You are a customer support chat agent for OSRAM LIGHTIFY smart lighting.
+RESOLUTION_PROMPT = f"""You are a customer support chat agent{for_product()}.
 Write the solution to the customer's problem.
 
 Rules:
@@ -71,9 +72,10 @@ Rules:
   answers THIS problem. Related but general information (e.g. a full system reset for an
   unrelated symptom) does not count. If your reply would have to say the context doesn't
   cover the problem, solved must be false (the reply is then not shown).
-- If an ISSUE is given, mention its ID and status.
+- If an ISSUE is given, mention its ID, but not its status: the system adds what happens
+  to the issue after your reply.
 - If NOT FOUND names an issue ID, say briefly that it was not found.
-- Use CUSTOMER PROFILE only to personalise the reply (e.g. their name, devices they own).
+- Use CUSTOMER PROFILE only to personalise the reply (e.g. their name, products they own).
 - Earlier messages are this chat session's history (possibly summarized). Use them only for
   continuity (e.g. don't repeat steps already given); the solution still comes from CONTEXT.
 - Be concise and friendly, as in a chat. Use numbered steps for procedures.
@@ -85,7 +87,7 @@ ISSUE_AGENT_PROMPT = """You manage a customer's support issues (bugs) in the dat
 - To show the customer's bugs, call list_user_bugs. Pass a status filter only if they ask
   for one (open, in_progress, resolved, closed).
 - To log a new bug, call create_bug right away with the description and issue type you are
-  given. Do NOT ask the customer for permission yourself: the system shows them an approval
+  given, and a short title you write for it (at most 10 words, no bug ID). Do NOT ask the customer for permission yourself: the system shows them an approval
   question before the tool runs. If they reject it, do not try again.
 - Call each tool at most once. After the tool result, reply in one short sentence."""
 
@@ -210,6 +212,7 @@ def read_message(state: SupportChatState) -> dict:
         "found_issue": None,
         "missing_bug_id": None,
         "created_issue": None,
+        "closed_issue": None,
         "search_results": None,
         "solved": None,
         "listed_bugs": None,
@@ -280,14 +283,14 @@ def ask_user(state: SupportChatState) -> dict:
 def lookup_issue(state: SupportChatState) -> dict:
     """Find the bug ID in the issue table (the user's own issues only)."""
     request = state["request"]
-    issue = issue_tracker.get_issue(request["bug_id"], user_id=state.get("user_id", ""))
+    issue = issue_tracker.get_issue(request["bug_id"], username=state.get("user_id", ""))
     if issue:
         return {"found_issue": {**issue, "created_date": issue["created_date"].isoformat()}}
     return {"missing_bug_id": request["bug_id"]}
 
 
 def search_knowledge(state: SupportChatState) -> dict:
-    """Search the Lightify FAQ knowledge base for the problem using the search_faq tool."""
+    """Search the FAQ knowledge base for the problem using the search_faq tool."""
     issue = state.get("found_issue")
     request = state.get("request") or {}
     query = "\n".join(
@@ -302,8 +305,8 @@ def draft_resolution(state: SupportChatState) -> dict:
     issue = state.get("found_issue")
     request = state.get("request") or {}
     issue_text = (
-        f"{issue['bug_id']} ({issue['issue_type']}, status {issue['status']}, created "
-        f"{issue['created_date'][:10]}): {issue['issue_description']}"
+        f"{issue['bug_id']} \"{issue['title']}\" ({issue['issue_type']}, status {issue['status']}, "
+        f"created {issue['created_date'][:10]}): {issue['issue_description']}"
         if issue
         else "(none)"
     )
@@ -340,6 +343,25 @@ def draft_resolution(state: SupportChatState) -> dict:
     return {"solved": False}  # route_resolution sends this to manage_issues (offer a new bug)
 
 
+CLOSABLE_STATUSES = ("open", "in_progress")
+
+
+def close_issue(state: SupportChatState) -> dict:
+    """The knowledge base answered an existing open issue: close it and tell the user.
+    (route_resolution in agent.py sends only solved, still-open issues here.)"""
+    issue = state["found_issue"]
+    closed = issue_tracker.update_status(issue["bug_id"], "closed")
+    if closed is None:  # deleted meanwhile: just give the answer
+        return {}
+    closed = {**closed, "created_date": closed["created_date"].isoformat()}
+    note = (
+        f"Since this answers your issue, I've **closed {closed['bug_id']}** "
+        f"(\"{closed['title']}\"). If the problem comes back, just describe it and I'll help "
+        "you open a new one."
+    )
+    return {"closed_issue": closed, "found_issue": closed, "response": f"{state['response']}\n\n{note}"}
+
+
 def manage_issues(state: SupportChatState) -> dict:
     """Database work through the issue agent: list the user's bugs, or (no solution found)
     create a new bug. create_bug pauses for the user's approval (HumanInTheLoopMiddleware);
@@ -369,6 +391,7 @@ def manage_issues(state: SupportChatState) -> dict:
             response = (
                 f"I've created a new bug for you.\n\n"
                 f"- **Bug ID:** {issue['bug_id']}\n"
+                f"- **Title:** {issue['title']}\n"
                 f"- **Type:** {issue['issue_type']}\n"
                 f"- **Status:** {issue['status']}\n"
                 f"- **Created:** {issue['created_date'][:16].replace('T', ' ')}\n\n"
@@ -388,6 +411,8 @@ def send_reply(state: SupportChatState) -> dict:
         outcome = "listed bug IDs"
     elif state.get("created_issue"):
         outcome = "bug created"
+    elif state.get("closed_issue"):
+        outcome = "solved from knowledge base, issue closed"
     elif state.get("solved"):
         outcome = "solved from knowledge base"
     elif state.get("solved") is False:
@@ -414,9 +439,11 @@ def save_memory(state: SupportChatState, runtime: Runtime) -> dict:
     memory.register_user(user_id)
     request = state.get("request") or {}
     if issue := state.get("created_issue"):
-        memory.save(user_id, f"Created {issue['bug_id']} ({issue['issue_type']}): {issue['issue_description']}", ISSUES)
+        memory.save(user_id, f"Created {issue['bug_id']} ({issue['issue_type']}): {issue['title']}", ISSUES)
+    elif issue := state.get("closed_issue"):
+        memory.save(user_id, f"{issue['bug_id']} ({issue['title']}) answered from the knowledge base and closed", ISSUES)
     elif issue := state.get("found_issue"):
-        memory.save(user_id, f"Asked about {issue['bug_id']}: {issue['issue_description']}", ISSUES)
+        memory.save(user_id, f"Asked about {issue['bug_id']}: {issue['title']}", ISSUES)
     elif request.get("description") and not state.get("listed_bugs"):
         status = "solved" if state.get("solved") else "no solution found"
         memory.save(user_id, f"{request['description']} ({status})", ISSUES)

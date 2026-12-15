@@ -1,4 +1,4 @@
-"""LIGHTIFY customer support agent: builds the LangGraph workflow and runs it.
+"""Customer support agent (answers from an FAQ knowledge base): builds the LangGraph workflow and runs it.
 
 Workflow for each request:
 1. Ask the user for their problem or their issue (bug) ID.
@@ -6,6 +6,8 @@ Workflow for each request:
 2. Bug ID given: look it up in the issue table. If found, use the stored issue to find the solution.
    If not found, say so and use the problem description (asking for one if missing).
 3. Search the FAQ knowledge base and reply with the solution.
+   If it answers an existing issue that is still open (or in progress), that issue is
+   closed and the reply tells the user (close_issue).
 4. No solution in the knowledge base:
    - new problem: the issue agent calls create_bug, which pauses for the user's approval
      (HumanInTheLoopMiddleware) and, on "yes", creates the bug and returns its ID.
@@ -42,10 +44,12 @@ from langgraph.types import Command, RetryPolicy
 from customer_support_agent.longtermmemory import LongTermMemory
 
 from .utils.nodes import (
+    CLOSABLE_STATUSES,
     GREETING,
     MAX_QUESTIONS,
     analyze_request,
     ask_user,
+    close_issue,
     decision_reader,
     draft_resolution,
     extract_personal_info,
@@ -91,10 +95,13 @@ def route_lookup(state: SupportChatState) -> Literal["search_knowledge", "ask_us
     return "ask_user"
 
 
-def route_resolution(state: SupportChatState) -> Literal["send_reply", "manage_issues"]:
-    """After draft_resolution: reply if solved or the bug already exists, else the issue
-    agent offers a new bug."""
-    if state.get("solved") or state.get("found_issue"):
+def route_resolution(state: SupportChatState) -> Literal["close_issue", "send_reply", "manage_issues"]:
+    """After draft_resolution: close the user's open issue if the knowledge base answered it;
+    reply if solved or the bug already exists; else the issue agent offers a new bug."""
+    issue = state.get("found_issue")
+    if state.get("solved") and issue and issue["status"] in CLOSABLE_STATUSES:
+        return "close_issue"
+    if state.get("solved") or issue:
         return "send_reply"
     return "manage_issues"
 
@@ -112,6 +119,8 @@ def build_workflow() -> StateGraph:
     workflow.add_node("lookup_issue", lookup_issue, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("search_knowledge", search_knowledge, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("draft_resolution", draft_resolution)
+    # Setting the status to closed twice is harmless, so a retry is safe.
+    workflow.add_node("close_issue", close_issue, retry_policy=RetryPolicy(max_attempts=3))
     # Issue agent (list / create bugs). No retry policy: a retried run could create the same bug twice.
     workflow.add_node("manage_issues", manage_issues)
     workflow.add_node("send_reply", send_reply)
@@ -126,6 +135,7 @@ def build_workflow() -> StateGraph:
     workflow.add_edge("give_up", "send_reply")
     workflow.add_edge("search_knowledge", "draft_resolution")
     workflow.add_edge("manage_issues", "send_reply")
+    workflow.add_edge("close_issue", "send_reply")
     workflow.add_edge("send_reply", "save_memory")
     workflow.add_edge("save_memory", END)
 

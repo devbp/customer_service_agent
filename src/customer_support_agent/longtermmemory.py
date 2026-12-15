@@ -90,6 +90,19 @@ class LongTermMemory:
         """Remove one fact by its key."""
         self._require_store().delete(self._user_namespace(user_id, category), key)
 
+    def clear(self, user_id: str) -> int:
+        """Delete everything stored for the user (every category). Returns the items deleted."""
+        store = self._require_store()
+        deleted = 0
+        while True:
+            # search() matches the namespace prefix, so this covers profile, issues, account, ...
+            items = store.search(self._user_namespace(user_id), limit=self.limit)
+            if not items:
+                return deleted
+            for item in items:
+                store.delete(tuple(item.namespace), item.key)
+            deleted += len(items)
+
 
 if __name__ == "__main__":
     with LongTermMemory() as memory:

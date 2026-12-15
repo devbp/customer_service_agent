@@ -1,1 +1,1 @@
-"""LIGHTIFY customer support: agent (support_agent/), chat and admin GUIs, auth API."""
+"""Customer support from an FAQ knowledge base: agent (support_agent/), chat and admin GUIs, auth API."""

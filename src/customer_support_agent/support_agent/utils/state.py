@@ -60,6 +60,7 @@ class SupportChatState(TypedDict):
     found_issue: dict | None  # existing issue row from Postgres
     missing_bug_id: str | None  # bug ID the user gave that is not in the database
     created_issue: dict | None  # new issue row inserted into Postgres
+    closed_issue: dict | None  # existing issue closed because the knowledge base answered it
     search_results: list[str] | None  # knowledge base passages
     solved: bool | None  # whether the knowledge base had a solution
     listed_bugs: bool | None  # the user's bug list was shown

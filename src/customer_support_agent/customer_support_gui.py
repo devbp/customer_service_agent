@@ -1,7 +1,10 @@
-"""Simple chat GUI for the LIGHTIFY customer support agent.
+"""Simple chat GUI for the customer support agent.
+
+The title shows SUPPORT_PRODUCT_NAME from .env when set (see branding.py).
 
 - Message history: one checkpointer thread per session (session ID), read back from Postgres.
 - Long-term memory: user ID, personal information and past issues, kept across sessions.
+- "Clear history" deletes all of the user's sessions and long-term memory (tickets are kept).
 
 Login goes through the auth API (auth_api.py), which must be running:
     python -m uv run uvicorn customer_support_agent.auth_api:app --port 8000
@@ -19,6 +22,7 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 
 from customer_support_agent.auth_client import log_out, require_login
+from customer_support_agent.branding import APP_TITLE
 from customer_support_agent.longtermmemory import LongTermMemory
 from customer_support_agent.support_agent.agent import (
     approval_request,
@@ -37,10 +41,10 @@ from customer_support_agent.support_agent.utils.tools import (
     issue_tracker,
 )
 
-st.set_page_config(page_title="LIGHTIFY support chat", page_icon=":material/support_agent:")
+st.set_page_config(page_title=APP_TITLE, page_icon=":material/support_agent:")
 
 MAX_SESSIONS = 15
-ARG_LABELS = {"issue_description": "Description", "issue_type": "Type"}  # create_bug args on the approval card
+ARG_LABELS = {"title": "Title", "issue_description": "Description", "issue_type": "Type"}  # create_bug args on the approval card
 
 
 # Streamlit reruns this script on every interaction, so open the Postgres
@@ -83,6 +87,22 @@ def user_sessions(user_id: str) -> list[str]:
     return session_ids
 
 
+def clear_user_data(user_id: str) -> tuple[int, int]:
+    """Delete all of the user's sessions (every checkpoint and pending write of each thread,
+    including the issue agent's) and their long-term memory. Support tickets are kept.
+    Returns (sessions deleted, memory items deleted)."""
+    thread_ids = {c.config["configurable"]["thread_id"] for c in app.checkpointer.list(None, filter={"user_id": user_id})}
+    for thread_id in thread_ids:
+        app.checkpointer.delete_thread(thread_id)
+    return len(thread_ids), memory.clear(user_id)
+
+
+def clear_history(user_id: str) -> None:
+    sessions, facts = clear_user_data(user_id)
+    new_session()
+    st.toast(f"Deleted {sessions} session(s) and {facts} saved memory item(s).", icon=":material/delete:")
+
+
 def session_messages(session_id: str, user_id: str) -> list:
     return app.get_state(session_config(session_id, user_id)).values.get("messages", [])
 
@@ -101,7 +121,7 @@ def describe(message: AIMessage) -> str:
 
 
 # --- Login through the auth API; the username is the user ID everywhere below ---
-user_id = require_login(title=":material/support_agent: LIGHTIFY support chat")
+user_id = require_login(title=f":material/support_agent: {APP_TITLE}")
 if st.session_state.get("user_id") != user_id:
     # First run after logging in: start a new session for this user.
     st.session_state.user_id = user_id
@@ -116,6 +136,16 @@ with st.sidebar:
     st.markdown(f"Signed in as **{user_id}**")
     st.button("Log out", icon=":material/logout:", width="stretch", on_click=log_out)
     st.button("New session", icon=":material/edit_square:", width="stretch", on_click=new_session)
+    with st.popover("Clear history", icon=":material/delete_sweep:", width="stretch"):
+        st.markdown(
+            "Delete **all your chat sessions** and everything the agent remembers about you "
+            "(personal information and issue history). Your support tickets are kept."
+        )
+        st.caption("This can't be undone.")
+        st.button(
+            "Delete everything", icon=":material/delete_forever:", type="primary", width="stretch",
+            key="confirm_clear", on_click=clear_history, args=(user_id,),
+        )
     st.caption(f"Session ID: `{session_id}`")
 
     st.subheader("Sessions")
@@ -144,7 +174,7 @@ with st.sidebar:
     st.markdown(
         "\n".join(
             f"- **{t['bug_id']}** · {t['issue_type']} · :blue-badge[{t['status']}] · "
-            f"{t['created_date']:%Y-%m-%d}  \n  {t['issue_description'].split(chr(10))[0]}"
+            f"{t['created_date']:%Y-%m-%d}  \n  {t['title']}"
             for t in tickets
         )
         or "_No issues yet. Ask the agent to create one._"
@@ -155,7 +185,7 @@ with st.sidebar:
     st.markdown("\n".join(f"- {issue}" for issue in reversed(issues[-10:])) or "_No issues yet._")
 
 # --- Main pane: this session's history, read from the checkpointer ---
-st.title(":material/support_agent: LIGHTIFY support chat")
+st.title(f":material/support_agent: {APP_TITLE}")
 
 # Every session opens by asking what the user wants (shown, not stored).
 with st.chat_message("assistant"):

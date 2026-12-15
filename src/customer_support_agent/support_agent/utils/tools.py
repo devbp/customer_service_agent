@@ -27,9 +27,9 @@ ISSUES = "issues"
 issue_tracker = IssueTracker()
 issue_tracker.setup()
 
-# Lightify FAQ vectors in ./chroma_db. The model loads on first use.
+# FAQ vectors in ./chroma_db. The model loads on first use.
 faq_kb = ChromaFAQKnowledgeBase()
-faq_kb.ensure_built()  # embeds the PDF only if the collection is empty
+faq_kb.ensure_built()  # embeds only sources the collection is missing
 
 
 # --- Issue agent tools (the user ID comes from the run context, not from the model) ---
@@ -47,29 +47,33 @@ def list_user_bugs(runtime: ToolRuntime[SupportContext], status: str = "") -> st
         return "You don't have any bugs on record yet."
     lines = [
         f"- **{i['bug_id']}** · {i['issue_type']} · {i['status']} · "
-        f"{i['created_date']:%Y-%m-%d} · {i['issue_description'].splitlines()[0]}"
+        f"{i['created_date']:%Y-%m-%d} · {i['title']}"
         for i in issues
     ]
     return f"You have {len(issues)} bug(s) on record:\n\n" + "\n".join(lines)
 
 
 @tool(response_format="content_and_artifact")
-def create_bug(runtime: ToolRuntime[SupportContext], issue_description: str, issue_type: IssueType) -> tuple[str, dict]:
+def create_bug(
+    runtime: ToolRuntime[SupportContext], title: str, issue_description: str, issue_type: IssueType
+) -> tuple[str, dict]:
     """Create a new bug (status open) for the customer in the support_issues table.
     The customer must approve this before it runs.
 
     Args:
+        title: A short title for the problem, at most 10 words, e.g. "App crashes when opening settings".
         issue_description: The customer's problem, in their words.
         issue_type: question, bug, billing, feature or complex.
     """
-    issue = issue_tracker.create_issue(runtime.context.user_id, issue_description, issue_type)
+    # runtime.context.user_id is the logged-in username; the tracker stores its app_users ID.
+    issue = issue_tracker.create_issue(runtime.context.user_id, title, issue_description, issue_type)
     issue = {**issue, "created_date": issue["created_date"].isoformat()}
     return f"Created {issue['bug_id']} (status {issue['status']}).", issue
 
 
 @tool
 def search_faq(query: str, k: int = 4) -> list[str]:
-    """Search the LIGHTIFY FAQ knowledge base; returns passages labelled with their page.
+    """Search the FAQ knowledge base; returns passages labelled with their source.
 
     Args:
         query: What to look for, e.g. the customer's problem.
@@ -80,7 +84,10 @@ def search_faq(query: str, k: int = 4) -> list[str]:
 
 
 def _source_label(meta: dict) -> str:
-    """'FAQ page 9' for the built-in FAQ, else the file name (plus page for PDFs)."""
+    """'FAQ page 9' for the built-in FAQ, the page URL for websites, else the file name
+    (plus page for PDFs)."""
+    if meta.get("kind") == "website":
+        return str(meta.get("url") or meta.get("source", "website"))
     name = Path(str(meta.get("source", ""))).name
     page = f"page {meta['page'] + 1}" if "page" in meta else ""
     if name in ("", DEFAULT_PDF.name):

@@ -1,8 +1,9 @@
 """Admin GUI: every user's support issues, and the support agent's knowledge base.
 
 - Issues: filter by status, type, user or text, and change an issue's status.
-- Knowledge base: add PDF/TXT/MD files (embedded and appended to the Chroma collection)
-  or remove them.
+- Knowledge base: add PDF/TXT/MD files or a whole website (embedded and appended to the
+  Chroma collection), or remove them. For a website, "Find pages" shows how many pages
+  there are before "Upload" downloads and embeds them.
 
 Login goes through the auth API (auth_api.py, must be running): each admin has their own
 bcrypt-hashed password in Supabase app_users, and role = 'admin' (sql/app_users_add_role.sql).
@@ -15,8 +16,9 @@ import pandas as pd
 import streamlit as st
 
 from customer_support_agent.auth_client import log_out, require_login
-from customer_support_agent.chroma_knowledge_base import ChromaFAQKnowledgeBase
+from customer_support_agent.chroma_knowledge_base import DEFAULT_PDF, MODES, ChromaFAQKnowledgeBase
 from customer_support_agent.issue_tracker import IssueTracker
+from customer_support_agent.website_loader import DEFAULT_MAX_PAGES, WebsiteLoader
 
 st.set_page_config(page_title="Support admin", page_icon=":material/admin_panel_settings:", layout="wide")
 
@@ -42,15 +44,15 @@ tracker = get_tracker()
 
 @st.cache_resource
 def get_kb() -> ChromaFAQKnowledgeBase:
-    """The support agent's knowledge base. No re-ranker: the admin app only adds and removes
-    files; the embedding model loads when the first file is added."""
-    return ChromaFAQKnowledgeBase(rerank_model=None)
+    """The support agent's knowledge base, in the saved model mode. No re-ranker: the admin app
+    only adds and removes sources; a local embedding model loads when first needed."""
+    return ChromaFAQKnowledgeBase(rerank=False)
 
 
 def load_issues() -> pd.DataFrame:
     """All issues, newest first, indexed by bug ID (so edits follow the issue, not the row)."""
     rows = tracker.list_all_issues()
-    columns = ["bug_id", "user_id", "issue_type", "status", "created_date", "issue_description"]
+    columns = ["bug_id", "title", "username", "user_id", "issue_type", "status", "created_date", "issue_description"]
     df = pd.DataFrame(rows, columns=columns)
     df["created_date"] = pd.to_datetime(df["created_date"], utc=True).dt.tz_convert(None)
     return df.set_index("bug_id")
@@ -72,47 +74,182 @@ if view_choice == ":material/menu_book: Knowledge base":
         "without rebuilding the rest; the chat app picks them up on its next search."
     )
     kb = get_kb()
+    kb._reload_if_changed()  # pick up a mode another admin session switched to
 
-    with st.form("kb_upload", clear_on_submit=True, border=True):
-        uploads = st.file_uploader(
-            "Add files",
-            type=["pdf", "txt", "md"],
-            accept_multiple_files=True,
-            help="PDF, TXT or Markdown. A file with the same name as one already added replaces it.",
+    # --- Models: local (this computer) or online (OpenRouter) ---
+    with st.container(border=True):
+        st.markdown("**Embedding and re-ranking models**")
+        mode_choice = st.segmented_control(
+            "Models",
+            list(MODES),
+            default=kb.mode,
+            format_func=lambda m: f"{':material/computer:' if m == 'local' else ':material/cloud:'} {MODES[m]['label']}",
+            key="kb_mode_choice",
+            label_visibility="collapsed",
+        ) or kb.mode
+        chosen = MODES[mode_choice]
+        st.caption(
+            f"Embeddings: `{chosen['embedding_model']}` · Re-ranking: `{chosen['rerank_model'].removeprefix('openrouter:')}`"
+            + (" (scores passages with the chat model)" if mode_choice == "online" else " (on this computer)")
         )
-        submitted = st.form_submit_button("Add to knowledge base", icon=":material/upload:", type="primary")
+        if mode_choice == kb.mode:
+            st.caption(f":material/check_circle: In use by the support agent: **{MODES[kb.mode]['label']}**.")
+        else:
+            st.caption(
+                f"Switching embeds anything the **{MODES[mode_choice]['label']}** collection doesn't have "
+                "yet, then the support agent uses these models from its next search."
+            )
+            if st.button(f"Switch to {MODES[mode_choice]['label']}", icon=":material/sync:", type="primary"):
+                try:
+                    with st.spinner(f"Syncing the knowledge base with {chosen['embedding_model']}..."):
+                        embedded = kb.set_mode(mode_choice)
+                    st.toast(f"Switched to {MODES[mode_choice]['label']} ({embedded} chunks embedded).", icon=":material/sync:")
+                    st.rerun()
+                except Exception as error:  # missing API key, OpenRouter error, ...
+                    st.error(f"Could not switch: {error}", icon=":material/error:")
 
-    if submitted and uploads:
-        added = 0
-        for upload in uploads:
-            try:
-                with st.spinner(f"Embedding {upload.name}..."):
-                    chunks = kb.add_file(upload.name, upload.getvalue())
-                st.success(f"Added **{upload.name}** ({chunks} chunks).", icon=":material/check_circle:")
-                added += 1
-            except Exception as error:  # bad type, no text, unreadable PDF, ...
-                st.error(f"Could not add **{upload.name}**: {error}", icon=":material/error:")
-        if added:
-            st.toast(f"Added {added} file(s) to the knowledge base.", icon=":material/check_circle:")
-    elif submitted:
-        st.warning("Choose at least one file to add.", icon=":material/warning:")
+    files_tab, website_tab = st.tabs([":material/upload_file: Upload files", ":material/language: Add a website"])
+
+    with files_tab:
+        with st.form("kb_upload", clear_on_submit=True, border=True):
+            uploads = st.file_uploader(
+                "Add files",
+                type=["pdf", "txt", "md"],
+                accept_multiple_files=True,
+                help="PDF, TXT or Markdown. A file with the same name as one already added replaces it.",
+            )
+            submitted = st.form_submit_button("Add to knowledge base", icon=":material/upload:", type="primary")
+
+        if submitted and uploads:
+            added = 0
+            for upload in uploads:
+                try:
+                    with st.spinner(f"Embedding {upload.name}..."):
+                        chunks = kb.add_file(upload.name, upload.getvalue())
+                    st.success(f"Added **{upload.name}** ({chunks} chunks).", icon=":material/check_circle:")
+                    added += 1
+                except Exception as error:  # bad type, no text, unreadable PDF, ...
+                    st.error(f"Could not add **{upload.name}**: {error}", icon=":material/error:")
+            if added:
+                st.toast(f"Added {added} file(s) to the knowledge base.", icon=":material/check_circle:")
+        elif submitted:
+            st.warning("Choose at least one file to add.", icon=":material/warning:")
+
+    # Step 1 finds the pages and shows how many; step 2 (Upload) downloads and embeds them.
+    with website_tab:
+        if message := st.session_state.pop("web_message", None):
+            st.success(message, icon=":material/check_circle:")
+
+        with st.form("kb_website", border=True):
+            site_url = st.text_input("Website link", placeholder="https://help.example.com/docs/")
+            max_pages = st.number_input(
+                "Maximum pages", min_value=1, max_value=2000, value=DEFAULT_MAX_PAGES, step=50,
+                help="Pages on the same site and under the link's folder are included, up to this many.",
+            )
+            find = st.form_submit_button("Find pages", icon=":material/travel_explore:", type="primary")
+
+        if find:
+            st.session_state.pop("web_found", None)
+            if not site_url.strip():
+                st.warning("Paste a website link first.", icon=":material/warning:")
+            else:
+                try:
+                    loader = WebsiteLoader(site_url, max_pages=int(max_pages))
+                    with st.status(f"Finding pages on {loader.name}...") as status:
+                        urls = loader.discover(progress=lambda count, url: status.update(label=f"Found {count} pages: {url}"))
+                        status.update(label=f"Found {len(urls)} pages", state="complete")
+                    st.session_state["web_found"] = {"loader": loader, "urls": urls, "max_pages": int(max_pages)}
+                except Exception as error:  # bad link, site unreachable, ...
+                    st.error(f"Could not read {site_url}: {error}", icon=":material/error:")
+
+        found = st.session_state.get("web_found")
+        if found:
+            loader, urls = found["loader"], found["urls"]
+            if not urls:
+                reason = (
+                    "The site refused the download (HTTP 403/429, usually a bot check such as Cloudflare)."
+                    if loader.blocked
+                    else "The site may block crawlers or build its pages with JavaScript."
+                )
+                st.warning(f"No pages found on **{loader.name}**. {reason}", icon=":material/warning:")
+            else:
+                limit_note = " (the maximum; raise it to include more)" if len(urls) >= found["max_pages"] else ""
+                st.info(f"**{len(urls)} pages** found on **{loader.name}**{limit_note}.", icon=":material/language:")
+                with st.expander("Pages found"):
+                    st.dataframe(pd.DataFrame({"Page": urls}), hide_index=True, column_config={"Page": st.column_config.LinkColumn()})
+                with st.container(horizontal=True):
+                    upload = st.button(f"Upload {len(urls)} pages", icon=":material/cloud_upload:", type="primary")
+                    if st.button("Cancel", icon=":material/close:"):
+                        st.session_state.pop("web_found", None)
+                        st.rerun()
+                if upload:
+                    progress = st.progress(0.0, text="Downloading pages...")
+                    pages = loader.load(
+                        urls, progress=lambda done, url: progress.progress(done / len(urls), text=f"Downloading {done}/{len(urls)}: {url}")
+                    )
+                    progress.empty()
+                    if not pages and loader.blocked:
+                        st.error(
+                            f"**{loader.name}** refused {loader.blocked} of {len(urls)} page downloads "
+                            "(HTTP 403/429, usually a bot check such as Cloudflare), so there was no text to add. "
+                            "Try a link the site serves without the check, or upload the pages as files.",
+                            icon=":material/block:",
+                        )
+                        st.stop()
+                    try:
+                        with st.spinner(f"Embedding {len(pages)} pages..."):
+                            chunks = kb.add_website(loader.name, loader.start_url, pages)
+                        loader.close()
+                        st.session_state.pop("web_found", None)
+                        st.session_state["web_message"] = (
+                            f"Added **{loader.name}**: {len(pages)} pages, {chunks} chunks."
+                        )
+                        st.rerun()
+                    except ValueError as error:  # no text on any page
+                        st.error(str(error), icon=":material/error:")
 
     sources = kb.sources()
     added_names = {path.name for path in kb.added_files()}
+    websites = kb.websites()
     with st.container(horizontal=True):
-        st.metric("Files", len(sources), border=True)
+        st.metric("Sources", len(sources), border=True)
         st.metric("Chunks", sum(sources.values()), border=True)
 
-    st.subheader("Files")
+    st.subheader("Sources")
     for name, chunks in sorted(sources.items()):
         with st.container(border=True, horizontal=True, vertical_alignment="center"):
-            st.markdown(f":material/description: **{name}**")
-            st.caption(f"{chunks} chunks · {'added' if name in added_names else 'built-in FAQ'}")
-            if name in added_names and st.button(
+            if name in websites:
+                st.markdown(f":material/language: **{name}**")
+                st.caption(f"{chunks} chunks · website, {websites[name]['pages']} pages")
+            else:
+                st.markdown(f":material/description: **{name}**")
+                st.caption(f"{chunks} chunks · {'added' if name in added_names else 'built-in FAQ'}")
+            if name == DEFAULT_PDF.name:
+                # The built-in FAQ: confirm first. The PDF file stays, so it can be restored.
+                with st.popover("Remove", icon=":material/delete:", key=f"remove_{name}"):
+                    st.markdown(
+                        f"Remove **{name}** ({chunks} chunks) from the knowledge base, in both Local "
+                        "and Online mode? The support agent stops using it. You can restore it later."
+                    )
+                    if st.button("Remove built-in FAQ", type="primary", icon=":material/delete:", key="confirm_remove_builtin"):
+                        removed = kb.remove_builtin_faq()
+                        st.toast(f"Removed {name} ({removed} chunks).", icon=":material/delete:")
+                        st.rerun()
+            elif (name in added_names or name in websites) and st.button(
                 "Remove", icon=":material/delete:", key=f"remove_{name}", help=f"Remove {name} and its chunks"
             ):
-                removed = kb.remove_file(name)
+                removed = kb.remove_website(name) if name in websites else kb.remove_file(name)
                 st.toast(f"Removed {name} ({removed} chunks).", icon=":material/delete:")
+                st.rerun()
+
+    if not kb.builtin_faq_enabled():
+        with st.container(border=True, horizontal=True, vertical_alignment="center"):
+            st.markdown(f":material/description: ~~{DEFAULT_PDF.name}~~")
+            st.caption("built-in FAQ · removed")
+            if st.button("Restore", icon=":material/restore:", key="restore_builtin"):
+                with st.spinner(f"Embedding {DEFAULT_PDF.name}..."):
+                    added = kb.restore_builtin_faq()
+                st.toast(f"Restored {DEFAULT_PDF.name} ({added} chunks).", icon=":material/restore:")
                 st.rerun()
     st.stop()
 
@@ -133,14 +270,15 @@ with st.container(border=True):
         status_filter = st.pills("Status", STATUSES, selection_mode="multi", default=STATUSES)
         type_filter = st.pills("Type", ISSUE_TYPES, selection_mode="multi", default=ISSUE_TYPES)
     with st.container(horizontal=True, vertical_alignment="bottom"):
-        user_filter = st.multiselect("Users", sorted(issues["user_id"].unique()), placeholder="All users")
-        search = st.text_input("Search descriptions", placeholder="e.g. gateway")
+        user_filter = st.multiselect("Users", sorted(issues["username"].unique()), placeholder="All users")
+        search = st.text_input("Search titles and descriptions", placeholder="e.g. gateway")
 
 view = issues[issues["status"].isin(status_filter) & issues["issue_type"].isin(type_filter)]
 if user_filter:
-    view = view[view["user_id"].isin(user_filter)]
+    view = view[view["username"].isin(user_filter)]
 if search:
-    view = view[view["issue_description"].str.contains(search, case=False, regex=False)]
+    text = view["title"] + "\n" + view["issue_description"]
+    view = view[text.str.contains(search, case=False, regex=False)]
 
 # --- Issues table (status is editable) ---
 st.subheader(f"Issues ({len(view)} of {len(issues)})")
@@ -152,10 +290,12 @@ edited = st.data_editor(
     view,
     key="issues_editor",
     num_rows="fixed",
-    disabled=["user_id", "issue_type", "created_date", "issue_description"],
+    disabled=["title", "username", "user_id", "issue_type", "created_date", "issue_description"],
     column_config={
         "_index": st.column_config.TextColumn("Bug ID", pinned=True),
-        "user_id": st.column_config.TextColumn("User"),
+        "title": st.column_config.TextColumn("Title", width="medium"),
+        "username": st.column_config.TextColumn("User"),
+        "user_id": st.column_config.TextColumn("User ID"),
         "issue_type": st.column_config.TextColumn("Type"),
         "status": st.column_config.SelectboxColumn("Status", options=STATUSES, required=True),
         "created_date": st.column_config.DatetimeColumn("Created", format="YYYY-MM-DD HH:mm"),

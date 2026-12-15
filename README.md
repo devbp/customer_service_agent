@@ -1,0 +1,252 @@
+# Customer Support Agent
+
+A customer support chat agent that answers from **your own knowledge base**: FAQ documents
+(PDF, TXT, Markdown) and whole websites. Nothing in the agent is tied to one product. Load a
+different set of FAQs and it supports that product instead.
+
+When the knowledge base has the answer, the agent replies with it. When it doesn't, the agent
+offers to open a support ticket and asks the customer to approve it first. When the knowledge
+base answers a ticket that is still open, the agent closes the ticket and tells the customer.
+
+Built with [LangChain](https://docs.langchain.com/oss/python/langchain/overview) and
+[LangGraph](https://docs.langchain.com/oss/python/langgraph/overview). Search uses
+[Chroma](https://www.trychroma.com/). Models run through
+[OpenRouter](https://openrouter.ai/), or locally for embeddings and re-ranking. The user
+interfaces use [Streamlit](https://streamlit.io/).
+
+---
+
+## Features
+
+**For customers (chat app)**
+- Ask a question in plain language, or give a ticket ID (`BUG-00012`) to follow it up.
+- Answers come only from the knowledge base, and each reply shows the sources it used.
+- No answer found: the agent offers to create a ticket and creates it only after the customer
+  agrees. The agent writes the ticket's title.
+- Asking about an open ticket that the knowledge base can now answer: the agent gives the
+  answer and **closes the ticket**.
+- "Show my tickets" lists the customer's tickets and their status.
+- Memory: each chat session keeps its history, and the agent remembers the customer across
+  sessions (name, devices, past issues). The customer can delete all of it with
+  **Clear history**.
+
+**For admins (admin app)**
+- **Issues:** every customer's tickets. Filter by status, type, user or text, and change a
+  ticket's status.
+- **Knowledge base:**
+  - Upload PDF, TXT or MD files.
+  - Paste a website link. **Find pages** shows how many pages were found before anything is
+    embedded, then **Upload** adds them. Zendesk help centres (`…/hc/<locale>/…`) are read
+    through their public API.
+  - Remove any source, including the bundled sample FAQ (which can be restored).
+  - Switch the embedding and re-ranking models between **Local** and **Online (OpenRouter)**.
+
+---
+
+## How it works
+
+### The support workflow (LangGraph)
+
+```
+read_message → load_memory → extract_personal_info → analyze_request
+                                                          │
+          ┌──────────────────────┬────────────────────────┼─────────────────────┐
+     list tickets           ticket ID given           problem described     nothing yet
+          │                      │                        │                     │
+    manage_issues          lookup_issue ──────────► search_knowledge        ask_user
+          │                                               │               (or give_up)
+          │                                        draft_resolution
+          │                    ┌──────────────────────────┼─────────────────────┐
+          │           answered + ticket open        answered, or         not answered,
+          │                    │                  ticket not open          no ticket
+          │               close_issue                     │                     │
+          │                    │                          │              manage_issues
+          │                    │                          │          (offer a ticket: the
+          │                    │                          │           customer approves)
+          └────────────────────┴───────────► send_reply ◄─┴─────────────────────┘
+                                                  │
+                                             save_memory
+```
+
+- **Follow-up questions** pause the graph with `interrupt()`, and the customer's next message
+  resumes it.
+- **Ticket creation** goes through a separate *issue agent* (`create_agent`).
+  `HumanInTheLoopMiddleware` pauses `create_bug` until the customer approves.
+- **Middleware on every agent:**
+  - summarization of long conversations
+  - a model-call limit that stops loops
+  - model fallback: other models are tried if the main model fails
+- **Persistence:**
+  - Postgres checkpointer: one thread per chat session.
+  - Postgres store: long-term memory per user.
+
+### Knowledge base search
+
+1. **Vector search:** Chroma finds the candidate passages closest to the question.
+2. **Re-ranking:** a re-ranker scores how well each candidate answers the question. The best
+   4 go to the model, which may use **only** those passages in its answer.
+
+| Mode | Embeddings | Re-ranking | Speed |
+|---|---|---|---|
+| Local | `Qwen/Qwen3-Embedding-0.6B` on this computer | `Qwen/Qwen3-Reranker-0.6B` | slow on CPU (about 12 s per search) |
+| Online (OpenRouter) | `qwen/qwen3-embedding-8b` | the chat model scores all candidates in one call | about 2–5 s per search |
+
+- **Separate collections:** each mode keeps its own Chroma collection (`faq_knowledge_base`
+  and `faq_knowledge_base_online`), because vectors from different models can't be mixed.
+- **Switching:** the admin app's **Switch** button changes the mode. Switching embeds only what
+  the target collection is missing, and the chat app follows on its next search, with no
+  restart.
+- **Chunking:** documents are split into chunks of 1000 characters that overlap by 200.
+  Website chunks start with their page's title, so the question and its answer stay together.
+
+---
+
+## Project layout
+
+```
+├── src/customer_support_agent/
+│   ├── support_agent/
+│   │   ├── agent.py              # the LangGraph workflow (nodes, edges, routing) and handle_message()
+│   │   ├── __main__.py           # terminal chat
+│   │   └── utils/
+│   │       ├── nodes.py          # node functions, prompts, agents and middleware
+│   │       ├── state.py          # graph state and structured-output schemas
+│   │       └── tools.py          # tools: search_faq, list_user_bugs, create_bug
+│   ├── customer_support_gui.py   # customer chat app (Streamlit)
+│   ├── admin_gui.py              # admin app: tickets + knowledge base (Streamlit)
+│   ├── auth_api.py               # login / sign-up API (FastAPI, bcrypt, Supabase)
+│   ├── auth_client.py            # login screen used by both Streamlit apps
+│   ├── chroma_knowledge_base.py  # knowledge base: sources, sync, modes, search
+│   ├── website_loader.py         # finds and reads a website's pages (sitemap, crawl, Zendesk API)
+│   ├── reranker.py               # local and online re-rankers
+│   ├── issue_tracker.py          # tickets in Supabase Postgres
+│   ├── longtermmemory.py         # per-user memory on the LangGraph Postgres store
+│   ├── branding.py               # optional product name (SUPPORT_PRODUCT_NAME) for prompts and titles
+│   └── sample_faqs.pdf           # bundled sample FAQ (remove it in the admin app, or replace it)
+├── sql/                          # one-time Supabase migrations
+├── chroma_db/                    # vector store (created on first run, not in git)
+├── knowledge_files/              # files and websites added in the admin app (not in git)
+└── kb_settings.json              # selected mode, sample-FAQ on/off (not in git)
+```
+
+---
+
+## Setup
+
+### 1. Requirements
+
+- Python 3.14 and [uv](https://docs.astral.sh/uv/).
+- A **PostgreSQL** database for chat history and memory. A local one is fine.
+- A **Supabase** project for user accounts and tickets.
+- An **OpenRouter** API key.
+
+### 2. Install
+
+```bash
+python -m uv sync
+```
+
+### 3. Configure `.env`
+
+Create a `.env` file in the project root. It is listed in `.gitignore`; never commit it.
+
+```dotenv
+# Models (chat, online embeddings and online re-ranking)
+OPENROUTER_API_KEY=...
+
+# Chat history (checkpointer) and long-term memory: any Postgres
+DATABASE_URL=postgresql://user:password@localhost:5432/support
+
+# Tickets: Supabase Postgres connection string
+SUPABASE_DB_URL=postgresql://...
+
+# Auth API: Supabase project URL and service-role key (server side only)
+SUPABASE_URL=https://<project>.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=...
+
+# Optional
+SUPPORT_PRODUCT_NAME=Acme Smart Home   # shown in the chat title and given to the prompts; unset = generic
+ADMIN_API_KEY=...             # protects POST /auth/users when REQUIRE_ADMIN_KEY is on
+AUTH_API_URL=http://127.0.0.1:8000
+FALLBACK_MODELS=openrouter:anthropic/claude-sonnet-5.5,openrouter:google/gemini-3.8-flash
+```
+
+The service-role key bypasses Supabase row-level security. Use it only in the backend, never in
+a browser or a shared client.
+
+### 4. Database
+
+- **Chat history and memory:** the tables are created automatically on first run.
+- **Tickets:** the `support_issues` table is created automatically. It has row-level security
+  on and no access for Supabase's public API roles.
+- **User accounts:** the auth API uses a Supabase table `app_users` with the columns `id`,
+  `username`, `password_hash` and `role`. Set it up with the scripts in `sql/`, run once in
+  Supabase's SQL Editor:
+  1. `app_users_add_role.sql` adds roles (`customer` or `admin`). Edit the username in it to
+     make your own account an admin.
+  2. `app_users_text_ids.sql` gives users readable IDs (`USR-000001`).
+  3. `support_issues_user_fk_title.sql` links tickets to users and adds ticket titles. This is
+     only needed when upgrading an older tickets table.
+
+---
+
+## Running
+
+Start the auth API first. Both apps sign in through it.
+
+```bash
+python -m uv run uvicorn customer_support_agent.auth_api:app --port 8000
+```
+
+Customer chat app (http://localhost:8501):
+
+```bash
+python -m uv run streamlit run src/customer_support_agent/customer_support_gui.py
+```
+
+Admin app (http://localhost:8502). Only accounts with `role = 'admin'` can sign in:
+
+```bash
+python -m uv run streamlit run src/customer_support_agent/admin_gui.py --server.port 8502
+```
+
+Terminal chat, with no login and no GUI:
+
+```bash
+python -m uv run python -m customer_support_agent.support_agent
+```
+
+---
+
+## Loading your own FAQs
+
+1. Open the admin app and go to **Knowledge base**.
+2. **Upload files:** PDF, TXT or MD. Each file is split, embedded and added straight away.
+   Uploading a file with the same name again replaces it.
+3. **Add a website:**
+   - Paste a link and click **Find pages**. Pages on the same host and under the link's folder
+     are found from the sitemap, or by following links.
+   - Check the page count and the page list, then click **Upload**.
+   - Sites behind a bot check (for example Cloudflare) can't be downloaded; the app says so.
+     Upload those pages as files instead.
+4. To use only your own content, **Remove** the bundled sample FAQ. **Restore** brings it back.
+
+Rebuild the active collection from scratch, for example after changing the chunk size:
+
+```bash
+python -m uv run python -m customer_support_agent.chroma_knowledge_base --rebuild
+```
+
+---
+
+## Security notes
+
+- Passwords are stored as bcrypt hashes. A failed login takes the same time whether or not the
+  username exists.
+- Tickets can be read and written only by this backend: row-level security is on, and the
+  Supabase API roles have no grants.
+- Tools get the customer's identity from the run context, never from the model, so the agent
+  can't list or create tickets for another user.
+- `auth_api.py` has `REQUIRE_ADMIN_KEY = False` for development, which means anyone who can
+  reach the API can create accounts. Set it to `True` and set `ADMIN_API_KEY` before the API
+  is reachable from other machines.
