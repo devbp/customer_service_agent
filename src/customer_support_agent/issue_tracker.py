@@ -117,6 +117,20 @@ class IssueTracker:
                 f"SELECT {COLUMNS} FROM {FROM} ORDER BY i.created_date DESC LIMIT %s", (limit,)
             ).fetchall()
 
+    def list_users(self) -> list[dict]:
+        """Every app user (never the password hash) with their ticket counts, oldest account first."""
+        query = """
+            SELECT u.id AS user_id, u.username, u.role, u.created_at,
+                   count(i.id) AS tickets,
+                   count(i.id) FILTER (WHERE i.status = 'open') AS open,
+                   count(i.id) FILTER (WHERE i.status = 'in_progress') AS in_progress,
+                   count(i.id) FILTER (WHERE i.status IN ('resolved', 'closed')) AS resolved_or_closed
+            FROM app_users u LEFT JOIN support_issues i ON i.user_id = u.id
+            GROUP BY u.id, u.username, u.role, u.created_at
+            ORDER BY u.created_at"""
+        with self._connect() as conn:
+            return conn.execute(query).fetchall()
+
     def update_status(self, bug_id: str, status: IssueStatus) -> dict | None:
         """Change an issue's status; returns the updated row, or None if not found."""
         with self._connect() as conn:

@@ -1,6 +1,5 @@
 """Node functions for the support agent graph, plus the prompts and models they use."""
 
-import os
 import re
 from datetime import date, timedelta
 
@@ -8,16 +7,15 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     HumanInTheLoopMiddleware,
     ModelCallLimitMiddleware,
-    ModelFallbackMiddleware,
     SummarizationMiddleware,
 )
-from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from customer_support_agent.branding import for_product
 from customer_support_agent.longtermmemory import LongTermMemory
+from customer_support_agent.models.chat import fallback_middleware, make_chat_model
 
 from .state import Decision, PersonalInfo, RequestAnalysis, Resolution, SupportChatState, SupportContext
 from .tools import (
@@ -93,16 +91,10 @@ ISSUE_AGENT_PROMPT = """You manage a customer's support issues (bugs) in the dat
 
 # --- Agents ---
 
-MODEL = "openrouter:openai/gpt-6-luna"
-model = init_chat_model(MODEL)
-
-# Optional fallback models, tried in order when the primary model fails (outage, rate
-# limit, refusal). Set FALLBACK_MODELS in .env as a comma-separated list to change them;
-# set it empty (FALLBACK_MODELS=) to turn fallback off. Unset: Claude, then Gemini.
-# (gemini-4-* models are blocked by this OpenRouter workspace's guardrails; 3.8 Flash is allowed.)
-DEFAULT_FALLBACK_MODELS = "openrouter:anthropic/claude-sonnet-5.5,openrouter:google/gemini-3.8-flash"
-FALLBACK_MODELS = [m.strip() for m in os.getenv("FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS).split(",") if m.strip()]
-fallback = [ModelFallbackMiddleware(*FALLBACK_MODELS)] if FALLBACK_MODELS else []
+# The chat model and its fallbacks are defined in customer_support_agent/models
+# (names in models/config.py; FALLBACK_MODELS in .env overrides the fallbacks).
+model = make_chat_model()
+fallback = fallback_middleware()
 
 # Long sessions: once the messages sent to an agent pass ~1000 tokens, older ones are
 # replaced by a summary and the 20 most recent are kept as they are.

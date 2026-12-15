@@ -1,6 +1,8 @@
 """Admin GUI: every user's support issues, and the support agent's knowledge base.
 
 - Issues: filter by status, type, user or text, and change an issue's status.
+- Ask: a chat agent (admin_agent.py) that answers questions about tickets and users, e.g.
+  "show only the oldest ticket", "show closed tickets", "show all users". Read-only.
 - Knowledge base: add PDF/TXT/MD files or a whole website (embedded and appended to the
   Chroma collection), or remove them. For a website, "Find pages" shows how many pages
   there are before "Upload" downloads and embeds them.
@@ -12,9 +14,13 @@ Run with:
     python -m uv run streamlit run src/customer_support_agent/admin_gui.py --server.port 8502
 """
 
+from uuid import uuid4
+
 import pandas as pd
 import streamlit as st
 
+from customer_support_agent.admin_agent import ask as ask_admin
+from customer_support_agent.admin_agent import build_admin_agent
 from customer_support_agent.auth_client import log_out, require_login
 from customer_support_agent.chroma_knowledge_base import DEFAULT_PDF, MODES, ChromaFAQKnowledgeBase
 from customer_support_agent.issue_tracker import IssueTracker
@@ -49,6 +55,38 @@ def get_kb() -> ChromaFAQKnowledgeBase:
     return ChromaFAQKnowledgeBase(rerank=False)
 
 
+@st.cache_resource
+def get_admin_agent():
+    """The ticket assistant of the Ask view (conversations kept in memory per admin session)."""
+    return build_admin_agent(tracker)
+
+
+EXAMPLE_QUESTIONS = [
+    "Show only the oldest ticket",
+    "Show closed tickets",
+    "Show all users",
+    "How many tickets per status?",
+    "Which user has the most open tickets?",
+]
+
+
+def show_table(table: dict) -> None:
+    """A table produced by one of the assistant's tools."""
+    st.caption(table["title"])
+    if not table["rows"]:
+        st.info("Nothing matches.", icon=":material/search_off:")
+        return
+    st.dataframe(
+        pd.DataFrame(table["rows"]),
+        hide_index=True,
+        column_config={
+            "bug_id": st.column_config.TextColumn("Bug ID", pinned=True),
+            "title": st.column_config.TextColumn("Title", width="medium"),
+            "issue_description": st.column_config.TextColumn("Description", width="large"),
+        },
+    )
+
+
 def load_issues() -> pd.DataFrame:
     """All issues, newest first, indexed by bug ID (so edits follow the issue, not the row)."""
     rows = tracker.list_all_issues()
@@ -61,11 +99,57 @@ def load_issues() -> pd.DataFrame:
 st.title(":material/admin_panel_settings: Support admin")
 view_choice = st.segmented_control(
     "View",
-    [":material/bug_report: Issues", ":material/menu_book: Knowledge base"],
+    [":material/bug_report: Issues", ":material/smart_toy: Ask", ":material/menu_book: Knowledge base"],
     default=":material/bug_report: Issues",
     key="admin_view",
     label_visibility="collapsed",
 )
+
+# --- Ask: a chat agent that analyses tickets and users (read-only) ---
+if view_choice == ":material/smart_toy: Ask":
+    agent = get_admin_agent()
+    chat = st.session_state.setdefault("admin_chat", [])
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(
+            "Ask about tickets and users in plain language. The assistant only reads; change "
+            "statuses in the Issues view."
+        )
+        if chat and st.button("New chat", icon=":material/refresh:", key="admin_chat_reset"):
+            st.session_state["admin_chat"] = []
+            st.session_state["admin_thread"] = str(uuid4())  # forget the conversation
+            st.rerun()
+
+    if not chat:
+        st.markdown("Try one of these, or type your own question below:")
+        with st.container(horizontal=True):
+            for example in EXAMPLE_QUESTIONS:
+                if st.button(example, key=f"example_{example}", type="tertiary"):
+                    st.session_state["admin_question"] = example
+                    st.rerun()
+
+    for turn in chat:
+        with st.chat_message(turn["role"]):
+            st.markdown(turn["content"])
+            for table in turn.get("tables", []):
+                show_table(table)
+
+    question = st.chat_input("e.g. show only the oldest open ticket") or st.session_state.pop("admin_question", None)
+    if question:
+        chat.append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.markdown(question)
+        with st.chat_message("assistant"):
+            try:
+                with st.spinner("Looking at the tickets..."):
+                    thread = st.session_state.setdefault("admin_thread", str(uuid4()))
+                    answer, tables = ask_admin(agent, question, thread_id=thread)
+            except Exception as error:  # model or database unreachable
+                answer, tables = f"Sorry, that didn't work: {error}", []
+            st.markdown(answer)
+            for table in tables:
+                show_table(table)
+        chat.append({"role": "assistant", "content": answer, "tables": tables})
+    st.stop()
 
 # --- Knowledge base: add or remove files the support agent searches ---
 if view_choice == ":material/menu_book: Knowledge base":

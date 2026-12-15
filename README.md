@@ -33,6 +33,11 @@ interfaces use [Streamlit](https://streamlit.io/).
 **For admins (admin app)**
 - **Issues:** every customer's tickets. Filter by status, type, user or text, and change a
   ticket's status.
+- **Ask:** a chat assistant that analyses tickets and users in plain language, for example
+  "show only the oldest ticket", "show closed tickets", "show all users", "how many tickets
+  per type?" or "which user has the most open tickets?". Each answer comes with the matching
+  table, and follow-up questions work ("now only their bug tickets"). It only reads data;
+  statuses are changed in the Issues view.
 - **Knowledge base:**
   - Upload PDF, TXT or MD files.
   - Paste a website link. **Find pages** shows how many pages were found before anything is
@@ -113,12 +118,17 @@ read_message → load_memory → extract_personal_info → analyze_request
 │   │       ├── state.py          # graph state and structured-output schemas
 │   │       └── tools.py          # tools: search_faq, list_user_bugs, create_bug
 │   ├── customer_support_gui.py   # customer chat app (Streamlit)
-│   ├── admin_gui.py              # admin app: tickets + knowledge base (Streamlit)
+│   ├── admin_gui.py              # admin app: tickets, Ask assistant, knowledge base (Streamlit)
+│   ├── admin_agent.py            # the admin's ticket assistant (read-only tools)
 │   ├── auth_api.py               # login / sign-up API (FastAPI, bcrypt, Supabase)
 │   ├── auth_client.py            # login screen used by both Streamlit apps
 │   ├── chroma_knowledge_base.py  # knowledge base: sources, sync, modes, search
 │   ├── website_loader.py         # finds and reads a website's pages (sitemap, crawl, Zendesk API)
-│   ├── reranker.py               # local and online re-rankers
+│   ├── models/                   # every model the project uses, one file per kind
+│   │   ├── config.py             # all model names: chat, fallbacks, embeddings, re-rankers
+│   │   ├── chat.py               # the chat model and fallback middleware
+│   │   ├── embeddings.py         # local (Hugging Face) and online (OpenRouter) embeddings
+│   │   └── rerankers.py          # local (Qwen3-Reranker) and online (chat model) re-rankers
 │   ├── issue_tracker.py          # tickets in Supabase Postgres
 │   ├── longtermmemory.py         # per-user memory on the LangGraph Postgres store
 │   ├── branding.py               # optional product name (SUPPORT_PRODUCT_NAME) for prompts and titles

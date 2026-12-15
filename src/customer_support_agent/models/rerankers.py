@@ -1,9 +1,11 @@
 """Re-rankers for knowledge base search. Both have rerank(query, docs) -> [(doc, score)], best first.
 
-- Qwen3Reranker (local): Qwen/Qwen3-Reranker-0.6B on this computer. For each (query, passage)
+Model names are in config.py.
+
+- Qwen3Reranker (local): LOCAL_RERANK_MODEL (Qwen3-Reranker) on this computer. For each (query, passage)
   pair it is asked whether the passage answers the query; the score is its probability of
   answering "yes" (0-1), following the model card's recipe.
-- LLMReranker (online): a chat model on OpenRouter reads the question and all candidate
+- LLMReranker (online): ONLINE_RERANK_MODEL, a chat model on OpenRouter, reads the question and all candidate
   passages in one call and gives each a 0-1 relevance score. (OpenRouter's dedicated rerank
   models are blocked by this workspace's guardrails.)
 
@@ -18,10 +20,10 @@ from pydantic import BaseModel, Field
 
 from customer_support_agent.branding import about_product
 
+from .config import LOCAL_RERANK_MODEL, ONLINE_RERANK_MODEL
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_RERANK_MODEL = "Qwen/Qwen3-Reranker-0.6B"
-ONLINE_RERANK_MODEL = "openrouter:openai/gpt-6-luna"
 DEFAULT_INSTRUCTION = (
     f"Given a customer's support question{about_product()}, judge whether the "
     "FAQ passage contains the answer"
@@ -40,7 +42,7 @@ class Qwen3Reranker:
 
     def __init__(
         self,
-        model_name: str = DEFAULT_RERANK_MODEL,
+        model_name: str = LOCAL_RERANK_MODEL,
         instruction: str = DEFAULT_INSTRUCTION,
         max_length: int = 1024,
         batch_size: int = 1,  # fastest on CPU (no padding); raise it on a GPU

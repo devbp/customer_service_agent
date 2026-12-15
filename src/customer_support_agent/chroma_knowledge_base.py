@@ -5,9 +5,11 @@ Chroma persists to a folder on disk (<project root>/chroma_db); no database serv
 Two model modes, chosen in the admin app (saved in <project root>/kb_settings.json, so the
 chat app follows the admin's choice on its next search):
 
-- local:  Qwen/Qwen3-Embedding-0.6B + Qwen/Qwen3-Reranker-0.6B on this computer (slow on CPU).
-- online: qwen/qwen3-embedding-8b through OpenRouter + a chat model on OpenRouter scoring the
-          candidates (reranker.LLMReranker). Needs OPENROUTER_API_KEY.
+- local:  Qwen3 embedding + Qwen3 re-ranker models on this computer (slow on CPU).
+- online: Qwen3 embeddings through OpenRouter + a chat model on OpenRouter scoring the
+          candidates (models.rerankers.LLMReranker). Needs OPENROUTER_API_KEY.
+
+The models themselves are defined in the models package (names in models/config.py).
 
 Vectors from different embedding models can't be compared, so each mode has its own Chroma
 collection (faq_knowledge_base, faq_knowledge_base_online). sync() brings the active collection up to
@@ -29,33 +31,29 @@ knowledge_files/websites/<site>.json). Each chunk records its source's file time
 """
 
 import json
-import os
 import re
 import sys
 import time
 from pathlib import Path
 from typing import Literal
 
-import httpx
-from dotenv import load_dotenv
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from customer_support_agent.branding import about_product
-from customer_support_agent.reranker import (
-    DEFAULT_RERANK_MODEL,
+from customer_support_agent.models.config import (
+    LOCAL_EMBEDDING_MODEL,
+    LOCAL_RERANK_MODEL,
+    ONLINE_EMBEDDING_MODEL,
     ONLINE_RERANK_MODEL,
-    LLMReranker,
-    Qwen3Reranker,
 )
+from customer_support_agent.models.embeddings import LazyEmbeddings, OpenRouterEmbeddings
+from customer_support_agent.models.rerankers import LLMReranker, Qwen3Reranker
 
 DEFAULT_PDF = Path(__file__).parent / "sample_faqs.pdf"  # built-in sample FAQ; can be removed
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / ".env")  # OPENROUTER_API_KEY for the online mode
 # <project root>/chroma_db  (gitignored)
 DEFAULT_PERSIST_DIR = PROJECT_ROOT / "chroma_db"
 # Files added through the admin app (gitignored). Kept on disk so a rebuild re-embeds them.
@@ -71,13 +69,13 @@ Mode = Literal["local", "online"]
 MODES: dict[str, dict] = {
     "local": {
         "label": "Local",
-        "embedding_model": "Qwen/Qwen3-Embedding-0.6B",  # 1024-dim, runs on CPU
-        "rerank_model": DEFAULT_RERANK_MODEL,
+        "embedding_model": LOCAL_EMBEDDING_MODEL,  # runs on CPU
+        "rerank_model": LOCAL_RERANK_MODEL,
         "collection_suffix": "",  # the original collection keeps its name
     },
     "online": {
         "label": "Online (OpenRouter)",
-        "embedding_model": "qwen/qwen3-embedding-8b",  # 4096-dim
+        "embedding_model": ONLINE_EMBEDDING_MODEL,
         "rerank_model": ONLINE_RERANK_MODEL,
         "collection_suffix": "_online",
         # The online re-ranker scores all candidates in one call, so it can look at more
@@ -86,15 +84,6 @@ MODES: dict[str, dict] = {
     },
 }
 DEFAULT_MODE: Mode = "local"
-DEFAULT_EMBEDDING_MODEL = MODES["local"]["embedding_model"]
-
-# Qwen3-Embedding models are instruction-aware: queries get a task instruction, passages are
-# embedded as they are.
-QUERY_INSTRUCTION = (
-    f"Instruct: Given a customer's support question{about_product()}, "
-    "retrieve FAQ passages that answer it\nQuery:"
-)
-OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
 
 
 # --- Mode setting (shared by the admin and chat apps through a small JSON file) ---
@@ -188,76 +177,6 @@ def load_website_chunks(path: Path) -> list[Document]:
                 chunk.page_content = f"{title}\n\n{chunk.page_content}"
             chunks.append(chunk)
     return chunks
-
-
-# --- Embedding models ---
-
-
-def make_embeddings(model_name: str = DEFAULT_EMBEDDING_MODEL) -> HuggingFaceEmbeddings:
-    """Local sentence-transformers embeddings, normalized for cosine similarity.
-    Qwen3 embedding models get the task instruction on queries."""
-    query_kwargs = {"normalize_embeddings": True}
-    if "Qwen3-Embedding" in model_name:
-        query_kwargs["prompt"] = QUERY_INSTRUCTION
-    return HuggingFaceEmbeddings(
-        model_name=model_name,
-        encode_kwargs={"normalize_embeddings": True},
-        query_encode_kwargs=query_kwargs,
-    )
-
-
-class LazyEmbeddings(Embeddings):
-    """Loads the local HuggingFace model on the first embed call, not at startup."""
-
-    def __init__(self, model_name: str):
-        self.model_name = model_name
-        self._model: Embeddings | None = None
-
-    def _load(self) -> Embeddings:
-        if self._model is None:
-            self._model = make_embeddings(self.model_name)
-        return self._model
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self._load().embed_documents(texts)
-
-    def embed_query(self, text: str) -> list[float]:
-        return self._load().embed_query(text)
-
-
-class OpenRouterEmbeddings(Embeddings):
-    """Embeddings from OpenRouter's /embeddings API (OPENROUTER_API_KEY from .env)."""
-
-    def __init__(self, model_name: str, batch_size: int = 64, timeout: float = 60):
-        self.model_name = model_name
-        self.batch_size = batch_size
-        self.timeout = timeout
-
-    def _embed(self, texts: list[str]) -> list[list[float]]:
-        key = os.environ.get("OPENROUTER_API_KEY")
-        if not key:
-            raise RuntimeError("Online embeddings need OPENROUTER_API_KEY in .env.")
-        vectors: list[list[float]] = []
-        for start in range(0, len(texts), self.batch_size):
-            response = httpx.post(
-                OPENROUTER_EMBEDDINGS_URL,
-                headers={"Authorization": f"Bearer {key}"},
-                json={"model": self.model_name, "input": texts[start : start + self.batch_size]},
-                timeout=self.timeout,
-            )
-            if response.status_code != 200:
-                message = response.json().get("error", {}).get("message", response.text)[:300]
-                raise RuntimeError(f"OpenRouter embeddings failed (HTTP {response.status_code}): {message}")
-            data = sorted(response.json()["data"], key=lambda item: item["index"])
-            vectors += [item["embedding"] for item in data]
-        return vectors
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self._embed(texts)
-
-    def embed_query(self, text: str) -> list[float]:
-        prefix = QUERY_INSTRUCTION if "qwen3-embedding" in self.model_name.lower() else ""
-        return self._embed([prefix + text])[0]
 
 
 # --- The knowledge base ---
