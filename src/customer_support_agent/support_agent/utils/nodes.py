@@ -1,5 +1,6 @@
 """Node functions for the support agent graph, plus the prompts and models they use."""
 
+import os
 import re
 from datetime import date, timedelta
 
@@ -7,9 +8,9 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     HumanInTheLoopMiddleware,
     ModelCallLimitMiddleware,
+    ModelFallbackMiddleware,
     SummarizationMiddleware,
 )
-from langchain.agents.structured_output import ToolStrategy
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
@@ -93,6 +94,14 @@ ISSUE_AGENT_PROMPT = """You manage a customer's support issues (bugs) in the dat
 MODEL = "openrouter:openai/gpt-6-luna"
 model = init_chat_model(MODEL)
 
+# Optional fallback models, tried in order when the primary model fails (outage, rate
+# limit, refusal). Set FALLBACK_MODELS in .env as a comma-separated list to change them;
+# set it empty (FALLBACK_MODELS=) to turn fallback off. Unset: Claude, then Gemini.
+# (gemini-4-* models are blocked by this OpenRouter workspace's guardrails; 3.8 Flash is allowed.)
+DEFAULT_FALLBACK_MODELS = "openrouter:anthropic/claude-sonnet-5.5,openrouter:google/gemini-3.8-flash"
+FALLBACK_MODELS = [m.strip() for m in os.getenv("FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS).split(",") if m.strip()]
+fallback = [ModelFallbackMiddleware(*FALLBACK_MODELS)] if FALLBACK_MODELS else []
+
 # Long sessions: once the messages sent to an agent pass ~1000 tokens, older ones are
 # replaced by a summary and the 20 most recent are kept as they are.
 summarization = SummarizationMiddleware(model=model, trigger=("tokens", 1000), keep=("messages", 20))
@@ -110,8 +119,11 @@ def structured_agent(schema: type, system_prompt: str):
         model=model,
         tools=[],
         system_prompt=system_prompt,
-        response_format=ToolStrategy(schema),
-        middleware=[call_limit, summarization],
+        # The bare schema lets each model use its own structured output (provider-native
+        # where supported). ToolStrategy forces a tool call, which Claude via OpenRouter rejects,
+        # so a Claude fallback would fail.
+        response_format=schema,
+        middleware=[call_limit, *fallback, summarization],
     )
 
 
@@ -144,6 +156,7 @@ issue_agent = create_agent(
     context_schema=SupportContext,
     middleware=[
         call_limit,
+        *fallback,
         HumanInTheLoopMiddleware(
             interrupt_on={
                 "create_bug": {"allowed_decisions": ["approve", "reject"], "description": bug_offer_question},
