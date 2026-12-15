@@ -1,6 +1,8 @@
-"""Admin GUI: every user's support issues from the support_issues table in Postgres.
+"""Admin GUI: every user's support issues, and the support agent's knowledge base.
 
-Filter by status, type, user or text, and change an issue's status.
+- Issues: filter by status, type, user or text, and change an issue's status.
+- Knowledge base: add PDF/TXT/MD files (embedded and appended to the Chroma collection)
+  or remove them.
 
 Login goes through the auth API (auth_api.py, must be running): each admin has their own
 bcrypt-hashed password in Supabase app_users, and role = 'admin' (sql/app_users_add_role.sql).
@@ -13,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 from customer_support_agent.auth_client import log_out, require_login
+from customer_support_agent.chroma_knowledge_base import ChromaFAQKnowledgeBase
 from customer_support_agent.issue_tracker import IssueTracker
 
 st.set_page_config(page_title="Support admin", page_icon=":material/admin_panel_settings:", layout="wide")
@@ -37,6 +40,13 @@ def get_tracker() -> IssueTracker:
 tracker = get_tracker()
 
 
+@st.cache_resource
+def get_kb() -> ChromaFAQKnowledgeBase:
+    """The support agent's knowledge base. No re-ranker: the admin app only adds and removes
+    files; the embedding model loads when the first file is added."""
+    return ChromaFAQKnowledgeBase(rerank_model=None)
+
+
 def load_issues() -> pd.DataFrame:
     """All issues, newest first, indexed by bug ID (so edits follow the issue, not the row)."""
     rows = tracker.list_all_issues()
@@ -47,8 +57,66 @@ def load_issues() -> pd.DataFrame:
 
 
 st.title(":material/admin_panel_settings: Support admin")
-st.caption("All users' issues from the support_issues table.")
+view_choice = st.segmented_control(
+    "View",
+    [":material/bug_report: Issues", ":material/menu_book: Knowledge base"],
+    default=":material/bug_report: Issues",
+    key="admin_view",
+    label_visibility="collapsed",
+)
 
+# --- Knowledge base: add or remove files the support agent searches ---
+if view_choice == ":material/menu_book: Knowledge base":
+    st.caption(
+        "Files the support agent searches for answers. New files are embedded and added "
+        "without rebuilding the rest; the chat app picks them up on its next search."
+    )
+    kb = get_kb()
+
+    with st.form("kb_upload", clear_on_submit=True, border=True):
+        uploads = st.file_uploader(
+            "Add files",
+            type=["pdf", "txt", "md"],
+            accept_multiple_files=True,
+            help="PDF, TXT or Markdown. A file with the same name as one already added replaces it.",
+        )
+        submitted = st.form_submit_button("Add to knowledge base", icon=":material/upload:", type="primary")
+
+    if submitted and uploads:
+        added = 0
+        for upload in uploads:
+            try:
+                with st.spinner(f"Embedding {upload.name}..."):
+                    chunks = kb.add_file(upload.name, upload.getvalue())
+                st.success(f"Added **{upload.name}** ({chunks} chunks).", icon=":material/check_circle:")
+                added += 1
+            except Exception as error:  # bad type, no text, unreadable PDF, ...
+                st.error(f"Could not add **{upload.name}**: {error}", icon=":material/error:")
+        if added:
+            st.toast(f"Added {added} file(s) to the knowledge base.", icon=":material/check_circle:")
+    elif submitted:
+        st.warning("Choose at least one file to add.", icon=":material/warning:")
+
+    sources = kb.sources()
+    added_names = {path.name for path in kb.added_files()}
+    with st.container(horizontal=True):
+        st.metric("Files", len(sources), border=True)
+        st.metric("Chunks", sum(sources.values()), border=True)
+
+    st.subheader("Files")
+    for name, chunks in sorted(sources.items()):
+        with st.container(border=True, horizontal=True, vertical_alignment="center"):
+            st.markdown(f":material/description: **{name}**")
+            st.caption(f"{chunks} chunks · {'added' if name in added_names else 'built-in FAQ'}")
+            if name in added_names and st.button(
+                "Remove", icon=":material/delete:", key=f"remove_{name}", help=f"Remove {name} and its chunks"
+            ):
+                removed = kb.remove_file(name)
+                st.toast(f"Removed {name} ({removed} chunks).", icon=":material/delete:")
+                st.rerun()
+    st.stop()
+
+st.caption("All users' issues from the support_issues table.")
 issues = load_issues()
 
 # --- Summary ---

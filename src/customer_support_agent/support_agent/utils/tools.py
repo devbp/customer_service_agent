@@ -2,12 +2,13 @@
 the FAQ knowledge base (Chroma) and long-term memory settings."""
 
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
-from customer_support_agent.chroma_knowledge_base import ChromaFAQKnowledgeBase
+from customer_support_agent.chroma_knowledge_base import DEFAULT_PDF, ChromaFAQKnowledgeBase
 from customer_support_agent.issue_tracker import IssueTracker
 
 from .state import IssueType, SupportContext
@@ -75,4 +76,13 @@ def search_faq(query: str, k: int = 4) -> list[str]:
         k: Number of passages to return.
     """
     docs = faq_kb.search(query, k=k)
-    return [f"[FAQ page {doc.metadata.get('page', 0) + 1}]\n{doc.page_content}" for doc in docs]
+    return [f"[{_source_label(doc.metadata)}]\n{doc.page_content}" for doc in docs]
+
+
+def _source_label(meta: dict) -> str:
+    """'FAQ page 9' for the built-in FAQ, else the file name (plus page for PDFs)."""
+    name = Path(str(meta.get("source", ""))).name
+    page = f"page {meta['page'] + 1}" if "page" in meta else ""
+    if name in ("", DEFAULT_PDF.name):
+        return f"FAQ {page}".strip()
+    return f"{name} {page}".strip()

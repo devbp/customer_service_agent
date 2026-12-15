@@ -17,3 +17,5 @@ gmail_seen_ids.json
 
 # Local vector store data
 chroma_db/
+# Files added to the knowledge base through the admin app
+knowledge_files/
