@@ -24,6 +24,7 @@ from customer_support_agent.admin_agent import build_admin_agent
 from customer_support_agent.auth_client import log_out, require_login
 from customer_support_agent.chroma_knowledge_base import DEFAULT_PDF, MODES, ChromaFAQKnowledgeBase
 from customer_support_agent.issue_tracker import IssueTracker
+from customer_support_agent.status_colors import color_rows, status_label
 from customer_support_agent.website_loader import DEFAULT_MAX_PAGES, WebsiteLoader
 
 st.set_page_config(page_title="Support admin", page_icon=":material/admin_panel_settings:", layout="wide")
@@ -76,8 +77,9 @@ def show_table(table: dict) -> None:
     if not table["rows"]:
         st.info("Nothing matches.", icon=":material/search_off:")
         return
+    df = pd.DataFrame(table["rows"])
     st.dataframe(
-        pd.DataFrame(table["rows"]),
+        color_rows(df) if "status" in df else df,
         hide_index=True,
         column_config={
             "bug_id": st.column_config.TextColumn("Bug ID", pinned=True),
@@ -364,14 +366,15 @@ if search:
     text = view["title"] + "\n" + view["issue_description"]
     view = view[text.str.contains(search, case=False, regex=False)]
 
-# --- Issues table (status is editable) ---
+# --- Issues table (status is editable). Rows are green when closed, red otherwise; Streamlit
+# does not style editable columns, so the status shows a colored dot instead. ---
 st.subheader(f"Issues ({len(view)} of {len(issues)})")
 if view.empty:
     st.info("No issues match these filters.")
     st.stop()
 
 edited = st.data_editor(
-    view,
+    color_rows(view),
     key="issues_editor",
     num_rows="fixed",
     disabled=["title", "username", "user_id", "issue_type", "created_date", "issue_description"],
@@ -381,7 +384,7 @@ edited = st.data_editor(
         "username": st.column_config.TextColumn("User"),
         "user_id": st.column_config.TextColumn("User ID"),
         "issue_type": st.column_config.TextColumn("Type"),
-        "status": st.column_config.SelectboxColumn("Status", options=STATUSES, required=True),
+        "status": st.column_config.SelectboxColumn("Status", options=STATUSES, required=True, format_func=status_label),
         "created_date": st.column_config.DatetimeColumn("Created", format="YYYY-MM-DD HH:mm"),
         "issue_description": st.column_config.TextColumn("Description", width="large"),
     },

@@ -53,26 +53,28 @@ interfaces use [Streamlit](https://streamlit.io/).
 ### The support workflow (LangGraph)
 
 ```
-read_message → load_memory → extract_personal_info → analyze_request
+read_message → guard → load_memory → extract_personal_info → analyze_request
+                                                                  │
+                  ┌──────────────────────┬────────────────────────┼─────────────────────┐
+             list tickets           ticket ID given           problem described     nothing yet
+                  │                      │                        │                     │
+            manage_issues          lookup_issue ──────────► search_knowledge        ask_user
+                  │                                               │               (or give_up)
+                  │                                        draft_resolution
+                  │                    ┌──────────────────────────┼─────────────────────┐
+                  │           answered + ticket open        answered, or         not answered,
+                  │                    │                  ticket not open          no ticket
+                  │               close_issue                     │                     │
+                  │                    │                          │              manage_issues
+                  │                    │                          │          (offer a ticket: the
+                  │                    │                          │           customer approves)
+                  └────────────────────┴───────────► send_reply ◄─┴─────────────────────┘
                                                           │
-          ┌──────────────────────┬────────────────────────┼─────────────────────┐
-     list tickets           ticket ID given           problem described     nothing yet
-          │                      │                        │                     │
-    manage_issues          lookup_issue ──────────► search_knowledge        ask_user
-          │                                               │               (or give_up)
-          │                                        draft_resolution
-          │                    ┌──────────────────────────┼─────────────────────┐
-          │           answered + ticket open        answered, or         not answered,
-          │                    │                  ticket not open          no ticket
-          │               close_issue                     │                     │
-          │                    │                          │              manage_issues
-          │                    │                          │          (offer a ticket: the
-          │                    │                          │           customer approves)
-          └────────────────────┴───────────► send_reply ◄─┴─────────────────────┘
-                                                  │
-                                             save_memory
+                                                     save_memory
 ```
 
+- **Security guard:** every customer message, including answers to follow-up questions, passes
+  the `guard` node first. A blocked message goes straight to `send_reply` with a fixed refusal.
 - **Follow-up questions** pause the graph with `interrupt()`, and the customer's next message
   resumes it.
 - **Ticket creation** goes through a separate *issue agent* (`create_agent`).
@@ -129,6 +131,8 @@ read_message → load_memory → extract_personal_info → analyze_request
 │   │   ├── chat.py               # the chat model and fallback middleware
 │   │   ├── embeddings.py         # local (Hugging Face) and online (OpenRouter) embeddings
 │   │   └── rerankers.py          # local (Qwen3-Reranker) and online (chat model) re-rankers
+│   ├── security.py               # security guard: jailbreak and misuse checks, rate limit, reply check
+│   ├── status_colors.py          # ticket colors used by both apps
 │   ├── issue_tracker.py          # tickets in Supabase Postgres
 │   ├── longtermmemory.py         # per-user memory on the LangGraph Postgres store
 │   ├── branding.py               # optional product name (SUPPORT_PRODUCT_NAME) for prompts and titles
@@ -202,7 +206,10 @@ a browser or a shared client.
 
 ## Running
 
-Start the auth API first. Both apps sign in through it.
+**Windows:** double-click `start_all.bat`. It starts the auth API, waits until it answers, then
+starts the chat app and the admin app, each in its own window. Close a window to stop that app.
+
+To start them one by one instead, begin with the auth API. Both apps sign in through it.
 
 ```bash
 python -m uv run uvicorn customer_support_agent.auth_api:app --port 8000
@@ -251,6 +258,15 @@ python -m uv run python -m customer_support_agent.chroma_knowledge_base --rebuil
 
 ## Security notes
 
+- The security guard (`security.py`) checks each customer message for jailbreaks, attempts to
+  reach other users' data, harmful requests and unrelated work. It uses fixed phrases first,
+  then a classifier model. If the classifier can't answer, the message is not let through.
+- Limits per user: 15 messages a minute and 4000 characters a message. Three blocked attacks
+  within 10 minutes pause the user for 15 minutes. These counts are kept in memory, so they
+  reset when the app restarts.
+- Replies that quote the agent's prompts or contain credentials are withheld, and images are
+  removed.
+- No filter stops every attack. The rules below hold even if one gets through.
 - Passwords are stored as bcrypt hashes. A failed login takes the same time whether or not the
   username exists.
 - Tickets can be read and written only by this backend: row-level security is on, and the

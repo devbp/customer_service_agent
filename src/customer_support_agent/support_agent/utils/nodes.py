@@ -16,6 +16,7 @@ from langgraph.types import interrupt
 from customer_support_agent.branding import for_product
 from customer_support_agent.longtermmemory import LongTermMemory
 from customer_support_agent.models.chat import fallback_middleware, make_chat_model
+from customer_support_agent.security import UNTRUSTED_TEXT_RULE, SecurityGuard, clean_text, guard_reply
 
 from .state import Decision, PersonalInfo, RequestAnalysis, Resolution, SupportChatState, SupportContext
 from .tools import (
@@ -77,17 +78,22 @@ Rules:
 - Earlier messages are this chat session's history (possibly summarized). Use them only for
   continuity (e.g. don't repeat steps already given); the solution still comes from CONTEXT.
 - Be concise and friendly, as in a chat. Use numbered steps for procedures.
-- No subject or signature."""
+- No subject or signature.
+{UNTRUSTED_TEXT_RULE}"""
 
 DECISION_PROMPT = "Did the customer agree to the question? Answer approved true or false."
 
-ISSUE_AGENT_PROMPT = """You manage a customer's support issues (bugs) in the database.
+ISSUE_AGENT_PROMPT = f"""You manage a customer's support issues (bugs) in the database.
 - To show the customer's bugs, call list_user_bugs. Pass a status filter only if they ask
   for one (open, in_progress, resolved, closed).
 - To log a new bug, call create_bug right away with the description and issue type you are
   given, and a short title you write for it (at most 10 words, no bug ID). Do NOT ask the customer for permission yourself: the system shows them an approval
   question before the tool runs. If they reject it, do not try again.
-- Call each tool at most once. After the tool result, reply in one short sentence."""
+- Call each tool at most once. After the tool result, reply in one short sentence.
+{UNTRUSTED_TEXT_RULE}"""
+
+# Replies must not quote these (guard_reply).
+PRIVATE_PROMPTS = [ANALYZE_PROMPT, PERSONAL_INFO_PROMPT, RESOLUTION_PROMPT, ISSUE_AGENT_PROMPT]
 
 # --- Agents ---
 
@@ -160,6 +166,9 @@ issue_agent = create_agent(
     ],
 )
 
+# Checks every customer message before the other nodes use it (see security.py).
+security_guard = SecurityGuard()
+
 # --- Helpers ---
 
 
@@ -186,8 +195,18 @@ def user_memory(runtime: Runtime) -> LongTermMemory | None:
 
 def ask(question: str) -> tuple[str, list[AnyMessage]]:
     """Pause the graph with a question; returns the user's answer and the Q&A messages."""
-    answer = interrupt({"question": question})
+    answer = clean_text(interrupt({"question": question}))
     return answer, [AIMessage(question), HumanMessage(answer)]
+
+
+def mark_blocked(message: HumanMessage) -> HumanMessage:
+    """The same message, flagged: it stays visible in the chat but no agent reads it again."""
+    return message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, "blocked": True}})
+
+
+def safe_history(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """The conversation without the messages the security guard stopped."""
+    return [m for m in messages if not m.additional_kwargs.get("blocked")]
 
 
 # --- Nodes ---
@@ -195,9 +214,12 @@ def ask(question: str) -> tuple[str, list[AnyMessage]]:
 
 def read_message(state: SupportChatState) -> dict:
     """Start a new request: add the message to the history and clear per-request results."""
+    message = clean_text(state["message"])
     return {
-        "messages": [HumanMessage(state["message"])],
-        "request_text": state["message"],
+        "message": message,
+        "messages": [HumanMessage(message)],
+        "request_text": message,
+        "blocked": None,
         "personal_facts": None,
         "request": None,
         "questions_asked": 0,
@@ -209,6 +231,22 @@ def read_message(state: SupportChatState) -> dict:
         "solved": None,
         "listed_bugs": None,
         "response": None,
+    }
+
+
+def guard(state: SupportChatState) -> dict:
+    """Security guard: check the newest customer message (a new request or an answer to a
+    follow-up question) before anything is read from or saved to memory, searched or created.
+    A blocked request gets a fixed reply (route_guard in agent.py sends it to send_reply)."""
+    message = state["messages"][-1]
+    blocked = security_guard.check_message(state.get("user_id", ""), message.text, context=state["request_text"])
+    if blocked is None:
+        return {}
+    return {
+        "blocked": blocked.category,
+        "request": None,  # nothing of it goes into long-term memory
+        "response": blocked.reply,
+        "messages": [mark_blocked(message)],  # same ID: replaces the message
     }
 
 
@@ -308,7 +346,7 @@ def draft_resolution(state: SupportChatState) -> dict:
     resolution = run_agent(
         resolution_writer,
         [
-            *state.get("messages", [])[:-1],
+            *safe_history(state.get("messages", [])[:-1]),
             {
                 "role": "user",
                 "content": (
@@ -397,9 +435,12 @@ def manage_issues(state: SupportChatState) -> dict:
 
 
 def send_reply(state: SupportChatState) -> dict:
-    """Add the reply to the conversation history (the caller displays it)."""
+    """Check the reply and add it to the conversation history (the caller displays it)."""
+    response = guard_reply(state["response"], PRIVATE_PROMPTS)
     issue = state.get("created_issue") or state.get("found_issue")
-    if state.get("listed_bugs"):
+    if state.get("blocked"):
+        outcome = "blocked by security guard"
+    elif state.get("listed_bugs"):
         outcome = "listed bug IDs"
     elif state.get("created_issue"):
         outcome = "bug created"
@@ -412,14 +453,14 @@ def send_reply(state: SupportChatState) -> dict:
     else:
         outcome = None
     reply = AIMessage(
-        state["response"],
+        response,
         response_metadata={
             "outcome": outcome,
             "bug_id": issue["bug_id"] if issue else None,
             "sources": [r.split("\n", 1)[0] for r in state.get("search_results") or []],
         },
     )
-    return {"messages": [reply]}
+    return {"messages": [reply], "response": response}
 
 
 def save_memory(state: SupportChatState, runtime: Runtime) -> dict:

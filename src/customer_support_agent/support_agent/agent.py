@@ -1,6 +1,8 @@
 """Customer support agent (answers from an FAQ knowledge base): builds the LangGraph workflow and runs it.
 
 Workflow for each request:
+0. The security guard checks every customer message (new requests and answers) for jailbreaks
+   and misuse. A blocked message gets a fixed reply; nothing else runs.
 1. Ask the user for their problem or their issue (bug) ID.
    If they ask to see their bug IDs, the issue agent lists them (list_user_bugs tool).
 2. Bug ID given: look it up in the issue table. If found, use the stored issue to find the solution.
@@ -42,6 +44,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, RetryPolicy
 
 from customer_support_agent.longtermmemory import LongTermMemory
+from customer_support_agent.security import clean_text
 
 from .utils.nodes import (
     CLOSABLE_STATUSES,
@@ -54,13 +57,16 @@ from .utils.nodes import (
     draft_resolution,
     extract_personal_info,
     give_up,
+    guard,
     load_memory,
     lookup_issue,
     manage_issues,
+    mark_blocked,
     read_message,
     run_agent,
     save_memory,
     search_knowledge,
+    security_guard,
     send_reply,
 )
 from .utils.state import SupportChatState
@@ -68,6 +74,14 @@ from .utils.tools import DB_URI, MEMORY_NAMESPACE
 
 
 # --- Routers: read the state a node just wrote and name the next node ---
+
+
+def route_guard(state: SupportChatState) -> Literal["send_reply", "load_memory", "analyze_request"]:
+    """After guard: refuse a blocked message; else start the request, or continue it if the
+    message answered a follow-up question."""
+    if state.get("blocked"):
+        return "send_reply"
+    return "analyze_request" if state.get("questions_asked") else "load_memory"
 
 
 def route_request(
@@ -111,6 +125,7 @@ def build_workflow() -> StateGraph:
     workflow = StateGraph(SupportChatState)
 
     workflow.add_node("read_message", read_message)
+    workflow.add_node("guard", guard)  # no retry: each run counts towards the rate limit
     workflow.add_node("load_memory", load_memory)
     workflow.add_node("extract_personal_info", extract_personal_info)
     workflow.add_node("analyze_request", analyze_request)
@@ -128,10 +143,10 @@ def build_workflow() -> StateGraph:
 
     # Fixed edges
     workflow.add_edge(START, "read_message")
-    workflow.add_edge("read_message", "load_memory")
+    workflow.add_edge("read_message", "guard")
     workflow.add_edge("load_memory", "extract_personal_info")
     workflow.add_edge("extract_personal_info", "analyze_request")
-    workflow.add_edge("ask_user", "analyze_request")  # re-analyze with the user's answer
+    workflow.add_edge("ask_user", "guard")  # check the answer, then re-analyze with it
     workflow.add_edge("give_up", "send_reply")
     workflow.add_edge("search_knowledge", "draft_resolution")
     workflow.add_edge("manage_issues", "send_reply")
@@ -140,6 +155,7 @@ def build_workflow() -> StateGraph:
     workflow.add_edge("save_memory", END)
 
     # Conditional edges: the router reads the state and returns the next node's name.
+    workflow.add_conditional_edges("guard", route_guard)
     workflow.add_conditional_edges("analyze_request", route_request)
     workflow.add_conditional_edges("lookup_issue", route_lookup)
     workflow.add_conditional_edges("draft_resolution", route_resolution)
@@ -206,14 +222,19 @@ def handle_message(
     # create_bug is waiting for approval: read the free-text reply as yes/no and resume the
     # issue agent with the matching decision. The question and answer go into the chat history.
     question = interrupt_question(value)
+    message = clean_text(message)
+    reply = HumanMessage(message)
+    if decision is None and security_guard.check_content(user_id, message):
+        decision = "reject"  # never create a ticket because of a blocked message
+        reply = mark_blocked(reply)
     if decision is None:
         read = run_agent(decision_reader, [{"role": "user", "content": f"QUESTION: {question}\nANSWER: {message}"}])
         decision = "approve" if read["approved"] else "reject"
-    answer = {"type": "approve"} if decision == "approve" else {"type": "reject", "message": message}
+    answer = {"type": "approve"} if decision == "approve" else {"type": "reject", "message": "The customer said no."}
     return app.invoke(
         Command(
             resume={"decisions": [answer]},
-            update={"messages": [AIMessage(question), HumanMessage(message)]},
+            update={"messages": [AIMessage(question), reply]},
         ),
         config,
     )

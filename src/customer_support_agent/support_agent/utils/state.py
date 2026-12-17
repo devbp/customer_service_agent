@@ -55,6 +55,7 @@ class SupportChatState(TypedDict):
     user_profile: list[str]  # personal info from long-term memory
     past_issues: list[str]  # earlier issues from long-term memory
     personal_facts: list[str] | None  # new personal info found in this message
+    blocked: str | None  # why the security guard stopped the request (its category), if it did
     request: RequestAnalysis | None
     questions_asked: int
     found_issue: dict | None  # existing issue row from Postgres

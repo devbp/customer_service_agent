@@ -24,6 +24,8 @@ from psycopg.rows import dict_row
 from customer_support_agent.auth_client import log_out, require_login
 from customer_support_agent.branding import APP_TITLE
 from customer_support_agent.longtermmemory import LongTermMemory
+from customer_support_agent.security import MAX_MESSAGE_CHARS
+from customer_support_agent.status_colors import status_badge
 from customer_support_agent.support_agent.agent import (
     approval_request,
     handle_message,
@@ -173,7 +175,7 @@ with st.sidebar:
     tickets = issue_tracker.list_issues(user_id, limit=10)
     st.markdown(
         "\n".join(
-            f"- **{t['bug_id']}** · {t['issue_type']} · :blue-badge[{t['status']}] · "
+            f"- **{t['bug_id']}** · {t['issue_type']} · {status_badge(t['status'])} · "
             f"{t['created_date']:%Y-%m-%d}  \n  {t['title']}"
             for t in tickets
         )
@@ -225,7 +227,7 @@ if decision:
         handle_message(app, session_id, user_id, decision.capitalize(), decision=decision)
     st.rerun()
 
-if message := st.chat_input("Type your message...", submit_mode="disable"):
+if message := st.chat_input("Type your message...", submit_mode="disable", max_chars=MAX_MESSAGE_CHARS):
     with st.chat_message("user"):
         st.markdown(message)
     with st.chat_message("assistant"), st.spinner("Working on it..."):

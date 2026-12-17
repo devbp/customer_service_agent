@@ -23,10 +23,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from customer_support_agent.issue_tracker import IssueStatus, IssueTracker, IssueType
 from customer_support_agent.models.chat import fallback_middleware, make_chat_model
+from customer_support_agent.security import UNTRUSTED_TEXT_RULE, strip_images
 
 MAX_ROWS_FOR_MODEL = 40  # rows the model reads; the admin sees the full table
 
-ADMIN_AGENT_PROMPT = """You are an assistant for the support team's admin. You answer questions
+ADMIN_AGENT_PROMPT = f"""You are an assistant for the support team's admin. You answer questions
 about support tickets (issues) and app users by calling your tools.
 
 - Always call a tool for data; never invent tickets, users or numbers.
@@ -38,7 +39,8 @@ about support tickets (issues) and app users by calling your tools.
 - The admin sees each tool's result as a table, so don't repeat whole tables: answer in one
   to three sentences, pointing out what matters (counts, the ticket asked for, patterns).
 - You can only read. If asked to change a ticket, say that statuses are changed in the
-  Issues table."""
+  Issues table.
+{UNTRUSTED_TEXT_RULE}"""
 
 
 def _table(rows: list[dict], title: str) -> dict:
@@ -206,4 +208,5 @@ def ask(agent, question: str, thread_id: str) -> tuple[str, list[dict]]:
     )
     new = result["messages"][before:]
     tables = [m.artifact for m in new if isinstance(m, ToolMessage) and m.artifact]
-    return result["messages"][-1].text, tables
+    # Ticket text comes from customers: don't let it load images in the admin's browser.
+    return strip_images(result["messages"][-1].text), tables
