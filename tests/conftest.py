@@ -140,6 +140,7 @@ class ScriptedModels:
         self.passages = list(self.PASSAGES)
         self.calls: list[str] = []
         self.analyzer_inputs: list[str] = []  # everything the request analyzer was sent
+        self.resolver_inputs: list[str] = []  # everything the answer writer was sent
 
     @staticmethod
     def default_analyze(text: str) -> dict:
@@ -180,6 +181,7 @@ def models(monkeypatch):
             return {"facts": scripted.facts(content.split("CUSTOMER MESSAGE:\n", 1)[1])}
         if agent is N.resolution_writer:
             scripted.calls.append("resolve")
+            scripted.resolver_inputs.append(content)
             # What the real model reads about the problem: the ticket (ISSUE) and PROBLEM.
             problem = content.split("ISSUE:\n", 1)[1].split("\n\nCONTEXT:", 1)[0]
             return scripted.resolve(problem, scripted.passages)

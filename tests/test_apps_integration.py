@@ -119,3 +119,17 @@ def test_settings_toggle_saves_the_setting(memory, monkeypatch):
     assert memory.get_setting(USER, DELETE_TICKETS_SETTING) is True
     app.toggle[0].set_value(False).run()
     assert memory.get_setting(USER, DELETE_TICKETS_SETTING) is False
+
+
+def test_reply_style_setting_is_saved(memory, monkeypatch):
+    from customer_support_agent.support_agent.utils.reply_styles import REPLY_STYLE_SETTING
+
+    monkeypatch.setenv("PYTEST_PAGE", "Settings")
+    app = signed_in("chat_app.py", "customer")
+    app.run()
+    assert not app.exception, [e.value for e in app.exception]
+    style = app.button_group(key="setting_reply_style")
+    assert style.value == "friendly"  # the default before anything is saved
+    style.set_value("formal").run()
+    assert memory.get_setting(USER, REPLY_STYLE_SETTING) == "formal"
+    assert "Polite and professional" in app.caption[0].value

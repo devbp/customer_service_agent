@@ -20,6 +20,7 @@ from customer_support_agent.longtermmemory import LongTermMemory
 from customer_support_agent.models.chat import fallback_middleware, make_chat_model
 from customer_support_agent.security import UNTRUSTED_TEXT_RULE, SecurityGuard, clean_text, guard_reply
 
+from .reply_styles import DEFAULT_REPLY_STYLE, REPLY_STYLE_SETTING, style_instruction
 from .state import Decision, PersonalInfo, RequestAnalysis, Resolution, SupportChatState, SupportContext
 from .tools import (
     DELETE_TICKETS_SETTING,
@@ -93,7 +94,11 @@ Rules:
 - Use CUSTOMER PROFILE only to personalise the reply (e.g. their name, products they own).
 - Earlier messages are this chat session's history (possibly summarized). Use them only for
   continuity (e.g. don't repeat steps already given); the solution still comes from CONTEXT.
-- Be concise and friendly, as in a chat. Use numbered steps for procedures.
+- Write in the REPLY STYLE given after the CONTEXT. The style changes only the wording:
+  every fact, figure, condition and step the answer needs stays in, and nothing is added to
+  sound warmer or more complete. If the customer's latest message asks for another tone or
+  length (e.g. "explain in more detail"), follow that for this reply.
+- Use numbered steps for procedures, each step on its own line, in every style.
 - No subject or signature.
 {UNTRUSTED_TEXT_RULE}"""
 
@@ -330,11 +335,13 @@ def load_memory(state: SupportChatState, runtime: Runtime) -> dict:
     """Read the user's profile and recent issues from the long-term store."""
     memory = user_memory(runtime)
     if memory is None:
-        return {"user_profile": [], "past_issues": []}
+        return {"user_profile": [], "past_issues": [], "reply_style": DEFAULT_REPLY_STYLE}
     user_id = state.get("user_id", "")
     return {
         "user_profile": memory.get(user_id, PROFILE),
         "past_issues": memory.get(user_id, ISSUES)[-5:],
+        # Read on every message, so a change on the Settings page applies to the next reply.
+        "reply_style": memory.get_setting(user_id, REPLY_STYLE_SETTING, DEFAULT_REPLY_STYLE),
     }
 
 
@@ -431,6 +438,8 @@ def draft_resolution(state: SupportChatState) -> dict:
                     f"NOT FOUND: {state.get('missing_bug_id') or '(none)'}\n\n"
                     f"PROBLEM:\n{request.get('description') or state['request_text']}\n\n"
                     f"CONTEXT:\n" + ("\n\n---\n\n".join(f"[{n}] {r}" for n, r in enumerate(results, 1)) or "(no context found)")
+                    # Last, so the style is fresh when the model starts writing.
+                    + f"\n\nREPLY STYLE:\n{style_instruction(state.get('reply_style'))}"
                 ),
             },
         ]

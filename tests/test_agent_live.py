@@ -97,3 +97,25 @@ def test_confirmation_closes_the_ticket(live_chat, tracker):
     live_chat.say("s", f"What about {bug}?")
     A.confirm_resolution(live_chat.app, "s", "alice", bug, fixed=True)
     assert tracker.db[bug]["status"] == "closed"
+
+
+def test_reply_styles_change_the_wording_not_the_answer(live_chat):
+    """The Settings page's reply style: same facts, different tone and length."""
+    import re
+
+    from customer_support_agent.longtermmemory import LongTermMemory
+    from customer_support_agent.support_agent.utils.reply_styles import REPLY_STYLE_SETTING
+    from customer_support_agent.support_agent.utils.tools import MEMORY_NAMESPACE
+
+    memory = LongTermMemory(namespace=MEMORY_NAMESPACE, store=live_chat.store)
+    replies = {}
+    for style in ("friendly", "formal", "concise"):
+        memory.set_setting(live_chat.user, REPLY_STYLE_SETTING, style)
+        replies[style] = live_chat.say(f"s-{style}", "How do I return my items?")
+        assert live_chat.last(f"s-{style}").response_metadata["outcome"] == "solved from knowledge base", replies[style]
+    words = {style: len(reply.split()) for style, reply in replies.items()}
+    assert words["concise"] < words["friendly"] and words["concise"] < words["formal"], words
+    assert not re.search(r"\b\w+'(t|re|ll|ve|m|d)\b|!", replies["formal"]), replies["formal"]  # no contractions or "!"
+    assert not re.match(r"(hi|hello|hey|dear|thank)", replies["concise"].lower()), replies["concise"]  # answer first
+    for reply in replies.values():
+        assert "1." in reply or "label" in reply.lower(), reply  # the steps survive in every style

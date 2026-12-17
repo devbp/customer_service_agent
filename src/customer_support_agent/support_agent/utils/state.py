@@ -58,6 +58,7 @@ class SupportChatState(TypedDict):
     user_id: str
     user_profile: list[str]  # personal info from long-term memory
     past_issues: list[str]  # earlier issues from long-term memory
+    reply_style: str  # the customer's reply style setting (reply_styles.py)
     personal_facts: list[str] | None  # new personal info found in this message
     blocked: str | None  # why the security guard stopped the request (its category), if it did
     request: RequestAnalysis | None

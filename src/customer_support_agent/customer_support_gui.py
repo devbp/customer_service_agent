@@ -39,6 +39,7 @@ from customer_support_agent.support_agent.agent import (
     workflow,
 )
 from customer_support_agent.support_agent.utils.nodes import AWAITING_CONFIRMATION, GREETING
+from customer_support_agent.support_agent.utils.reply_styles import DEFAULT_REPLY_STYLE, REPLY_STYLE_SETTING, REPLY_STYLES
 from customer_support_agent.support_agent.utils.tools import (
     DB_URI,
     DELETE_TICKETS_SETTING,
@@ -270,9 +271,29 @@ def chat_page() -> None:
         st.rerun()  # redraw from the checkpointer and refresh the sidebar
 
 
+def save_reply_style() -> None:
+    memory.set_setting(user_id, REPLY_STYLE_SETTING, st.session_state.setting_reply_style)
+
+
 def settings_page() -> None:
     """The customer's own settings, saved in the long-term store."""
     st.title(":material/settings: Settings")
+    with st.container(border=True):
+        st.markdown("**Replies**")
+        saved = memory.get_setting(user_id, REPLY_STYLE_SETTING, DEFAULT_REPLY_STYLE)
+        style = st.segmented_control(
+            "Reply style",
+            list(REPLY_STYLES),
+            default=saved if saved in REPLY_STYLES else DEFAULT_REPLY_STYLE,
+            format_func=lambda name: REPLY_STYLES[name].label,
+            required=True,
+            key="setting_reply_style",
+            on_change=save_reply_style,
+        )
+        st.caption(
+            f"{REPLY_STYLES[style].description} Applies to the assistant's answers from your next "
+            "message on. You can still ask for more detail or a shorter answer in the chat."
+        )
     with st.container(border=True):
         st.markdown("**Support tickets**")
         st.toggle(
