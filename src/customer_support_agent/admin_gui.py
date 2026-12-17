@@ -3,6 +3,7 @@
 - Issues: filter by status, type, user or text, and change an issue's status.
 - Ask: a chat agent (admin_agent.py) that answers questions about tickets and users, e.g.
   "show only the oldest ticket", "show closed tickets", "show all users". Read-only.
+- Costs: what each chat session cost, per user (Supabase session_costs, see session_costs.py).
 - Knowledge base: add PDF/TXT/MD files or a whole website (embedded and appended to the
   Chroma collection), or remove them. For a website, "Find pages" shows how many pages
   there are before "Upload" downloads and embeds them.
@@ -24,6 +25,7 @@ from customer_support_agent.admin_agent import build_admin_agent
 from customer_support_agent.auth_client import log_out, require_login
 from customer_support_agent.chroma_knowledge_base import DEFAULT_PDF, MODES, ChromaFAQKnowledgeBase
 from customer_support_agent.issue_tracker import IssueTracker
+from customer_support_agent.session_costs import SessionCostStore, track_session_cost
 from customer_support_agent.status_colors import color_rows, status_label
 from customer_support_agent.website_loader import DEFAULT_MAX_PAGES, WebsiteLoader
 
@@ -47,6 +49,11 @@ def get_tracker() -> IssueTracker:
 
 
 tracker = get_tracker()
+
+
+@st.cache_resource
+def get_cost_store() -> SessionCostStore:
+    return SessionCostStore()
 
 
 @st.cache_resource
@@ -101,7 +108,12 @@ def load_issues() -> pd.DataFrame:
 st.title(":material/admin_panel_settings: Support admin")
 view_choice = st.segmented_control(
     "View",
-    [":material/bug_report: Issues", ":material/smart_toy: Ask", ":material/menu_book: Knowledge base"],
+    [
+        ":material/bug_report: Issues",
+        ":material/smart_toy: Ask",
+        ":material/payments: Costs",
+        ":material/menu_book: Knowledge base",
+    ],
     default=":material/bug_report: Issues",
     key="admin_view",
     label_visibility="collapsed",
@@ -144,13 +156,104 @@ if view_choice == ":material/smart_toy: Ask":
             try:
                 with st.spinner("Looking at the tickets..."):
                     thread = st.session_state.setdefault("admin_thread", str(uuid4()))
-                    answer, tables = ask_admin(agent, question, thread_id=thread)
+                    # The admin's own chats are costed too, as sessions of the admin's user.
+                    with track_session_cost(admin, thread, get_cost_store()):
+                        answer, tables = ask_admin(agent, question, thread_id=thread)
             except Exception as error:  # model or database unreachable
                 answer, tables = f"Sorry, that didn't work: {error}", []
             st.markdown(answer)
             for table in tables:
                 show_table(table)
         chat.append({"role": "assistant", "content": answer, "tables": tables})
+    st.stop()
+
+# --- Costs: what each session cost, per user (the shared session_costs table) ---
+COST_FORMAT = "$%.4f"  # one message usually costs a fraction of a cent
+COST_PARTS = {  # session_costs column -> label; chat is this app's, the rest other apps'
+    "agent_usd": "Chat",
+    "search_usd": "Search",
+    "upload_usd": "Uploads",
+    "testgen_usd": "Test generation",
+    "eval_usd": "Evaluation",
+}
+
+
+def load_costs() -> pd.DataFrame:
+    """Every session's costs, newest activity first."""
+    columns = ["session_id", "username", "user_id", "answers", "tokens", *COST_PARTS, "total_usd",
+               "started_at", "updated_at"]
+    costs = pd.DataFrame(get_cost_store().list_sessions(), columns=columns)
+    for column in [*COST_PARTS, "total_usd"]:
+        costs[column] = costs[column].astype(float)
+    costs["session_id"] = costs["session_id"].astype(str)
+    return costs
+
+
+def cost_columns(first: str) -> dict:
+    """Column settings shared by both tables (first: label of the first column)."""
+    return {
+        "username": st.column_config.TextColumn(first, pinned=True),
+        "answers": st.column_config.NumberColumn("Answers", help="Messages the chat agent answered"),
+        "tokens": st.column_config.NumberColumn("Tokens", format="compact"),
+        **{c: st.column_config.NumberColumn(label, format=COST_FORMAT) for c, label in COST_PARTS.items()},
+        "total_usd": st.column_config.NumberColumn("Total", format=COST_FORMAT),
+        "updated_at": st.column_config.DatetimeColumn("Last active", format="YYYY-MM-DD HH:mm"),
+        "started_at": st.column_config.DatetimeColumn("Started", format="YYYY-MM-DD HH:mm"),
+    }
+
+
+if view_choice == ":material/payments: Costs":
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(
+            "What each session cost in model calls, as reported by OpenRouter (USD). The chat "
+            "columns are added after every message; the other apps sharing the table fill the rest."
+        )
+        if st.button("Refresh", icon=":material/refresh:", key="costs_refresh"):
+            st.rerun()
+    costs = load_costs()
+    if costs.empty:
+        st.info("No costs recorded yet. They appear after the first chat message.", icon=":material/info:")
+        st.stop()
+
+    with st.container(horizontal=True):
+        st.metric("Total cost", f"${costs['total_usd'].sum():.4f}", border=True)
+        st.metric("Chat and search", f"${costs['agent_usd'].sum() + costs['search_usd'].sum():.4f}", border=True)
+        st.metric("Sessions", len(costs), border=True)
+        st.metric("Users", costs["username"].nunique(), border=True)
+
+    with st.container(border=True):
+        st.markdown("**Cost per user**")
+        per_user = (
+            costs.groupby("username")
+            .agg(sessions=("session_id", "count"), answers=("answers", "sum"), tokens=("tokens", "sum"),
+                 **{c: (c, "sum") for c in [*COST_PARTS, "total_usd"]}, updated_at=("updated_at", "max"))
+            .sort_values("total_usd", ascending=False)
+            .reset_index()
+        )
+        st.dataframe(
+            per_user,
+            hide_index=True,
+            column_config=cost_columns("User") | {"sessions": st.column_config.NumberColumn("Sessions")},
+            column_order=["username", "sessions", "answers", "tokens", *COST_PARTS, "total_usd", "updated_at"],
+            alt="Total cost of each user, most expensive first",
+        )
+
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown("**Cost per session**")
+            users = st.multiselect(
+                "Users", sorted(costs["username"].unique()), placeholder="All users",
+                key="costs_users", label_visibility="collapsed",
+            )
+        sessions = costs[costs["username"].isin(users)] if users else costs
+        st.dataframe(
+            sessions,
+            hide_index=True,
+            column_config=cost_columns("User") | {"session_id": st.column_config.TextColumn("Session")},
+            column_order=["username", "session_id", "answers", "tokens", *COST_PARTS, "total_usd",
+                          "started_at", "updated_at"],
+            alt="Cost of each session, most recently active first",
+        )
     st.stop()
 
 # --- Knowledge base: add or remove files the support agent searches ---

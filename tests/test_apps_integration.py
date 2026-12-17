@@ -1,7 +1,7 @@
 """The Streamlit apps on the real databases (run with --integration; the auth API is not
 needed: the tests sign in through session state).
 
-Reads: tickets in Supabase (admin app), chat history and memory in DATABASE_URL.
+Reads: tickets and session costs in Supabase (admin app), chat history and memory in DATABASE_URL.
 Writes, then removes: one chat thread and one setting for the user "pytest-app-user".
 Tickets shown in the chat app are in memory (tests/apps/fake_tickets.py)."""
 
@@ -77,6 +77,21 @@ def test_admin_app_loads_and_colors_tickets():
         assert "33, 195, 84" in styles  # green
     if statuses - {"closed"}:
         assert "255, 75, 75" in styles  # red
+
+
+def test_admin_costs_view_shows_sessions_per_user():
+    """Reads the real session_costs table; writes nothing."""
+    app = signed_in("admin_app.py", "admin")
+    app.session_state.admin_view = ":material/payments: Costs"
+    app.run()
+    assert not app.exception, [e.value for e in app.exception]
+    if app.info:  # no costs recorded yet
+        return
+    labels = [m.label for m in app.metric]
+    assert labels == ["Total cost", "Chat and search", "Sessions", "Users"]
+    per_user, per_session = app.dataframe[0].value, app.dataframe[1].value
+    assert per_user["sessions"].sum() == len(per_session) == int(app.metric[2].value)
+    assert abs(per_user["total_usd"].sum() - per_session["total_usd"].sum()) < 1e-9
 
 
 def test_confirm_buttons_close_the_ticket(thread):

@@ -40,3 +40,20 @@ class FakeTracker:
 
     def delete_issue(self, bug_id, username):
         return self.db.pop(bug_id) if self.get_issue(bug_id, username) else None
+
+
+class FakeCostStore:
+    """The chat columns of the session_costs table in memory: one row per session."""
+
+    def __init__(self):
+        self.rows: dict[str, dict] = {}
+
+    def add(self, username, session_id, tracker):
+        row = self.rows.setdefault(
+            session_id, {"username": username, "answers": 0, "tokens": 0, "agent_usd": 0, "search_usd": 0}
+        )
+        if row["username"] != username:
+            return  # someone else's session: not added (as in SQL)
+        row["answers"] += 1
+        for field in ("tokens", "agent_usd", "search_usd"):
+            row[field] += getattr(tracker, field)

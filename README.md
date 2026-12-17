@@ -44,6 +44,8 @@ interfaces use [Streamlit](https://streamlit.io/).
   per type?" or "which user has the most open tickets?". Each answer comes with the matching
   table, and follow-up questions work ("now only their bug tickets"). It only reads data;
   statuses are changed in the Issues view.
+- **Costs:** what each session cost, per user and per session: chat, search and total, in US
+  dollars. See [Session costs](#session-costs).
 - **Knowledge base:**
   - Upload PDF, TXT or MD files.
   - Paste a website link. **Find pages** shows how many pages were found before anything is
@@ -139,6 +141,39 @@ read_message → load_memory ─┬─► guard ──────────�
   for orders under 200 €. Changing this setting (`WEBSITE_CHUNKING`) re-embeds the website
   chunks on the next start.
 
+### Session costs
+
+Every user message is costed and added to the session's row in the Supabase table
+`session_costs`. The admin app's **Costs** view shows the totals per user and per session.
+
+- **The price comes from OpenRouter.** Each reply carries its own cost (`cost` in the chat
+  model's response metadata, `usage.cost` for embeddings), so there is no price list to keep
+  up to date. A failed call, such as a refused model before its fallback, costs nothing and
+  isn't counted.
+- **Every call is caught.** `session_costs.py` is a LangChain callback handler, registered with
+  LangChain's configure hook. While `handle_message` runs, it receives every chat model call:
+  - the graph's nodes, including the parallel ones
+  - the agents inside the nodes and their fallback models
+  - the security guard
+  - the online re-ranker
+  
+  The search embedding reports its cost separately.
+- **What is saved:** the support app fills the chat columns of a session's row:
+  - `answers`: messages answered
+  - `tokens`: input and output tokens
+  - `agent_usd`: the agent's model calls
+  - `search_usd`: the query embedding and the re-ranker, which is tagged `kb_search`
+
+  `total_usd` is computed by the database. The upload, test-generation and evaluation columns
+  belong to other apps that share the table.
+- **The admin's Ask chats** are costed too, as sessions of the admin's account.
+- **Rows outlive the chat history.** Clearing the chat history keeps them, because they record
+  what was spent. Deleting the user deletes them.
+- **Saving never breaks the chat.** If Supabase is unreachable, the error is logged and the
+  reply still arrives. A message that fails half-way is still costed.
+- **Local models are free here.** Local embeddings and the Qwen3 re-ranker run on this computer,
+  so they add no cost.
+
 ---
 
 ## Project layout
@@ -153,7 +188,7 @@ read_message → load_memory ─┬─► guard ──────────�
 │   │       ├── state.py          # graph state and structured-output schemas
 │   │       └── tools.py          # tools: search_faq, list_user_bugs, create_bug, delete_bug
 │   ├── customer_support_gui.py   # customer chat app (Streamlit)
-│   ├── admin_gui.py              # admin app: tickets, Ask assistant, knowledge base (Streamlit)
+│   ├── admin_gui.py              # admin app: tickets, Ask assistant, costs, knowledge base (Streamlit)
 │   ├── admin_agent.py            # the admin's ticket assistant (read-only tools)
 │   ├── auth_api.py               # login / sign-up API (FastAPI, bcrypt, Supabase)
 │   ├── auth_client.py            # login screen used by both Streamlit apps
@@ -165,6 +200,7 @@ read_message → load_memory ─┬─► guard ──────────�
 │   │   ├── embeddings.py         # local (Hugging Face) and online (OpenRouter) embeddings
 │   │   └── rerankers.py          # local (Qwen3-Reranker) and online (chat model) re-rankers
 │   ├── security.py               # security guard: jailbreak and misuse checks, rate limit, reply check
+│   ├── session_costs.py          # cost of each session (callback handler) -> Supabase session_costs
 │   ├── status_colors.py          # ticket colors used by both apps
 │   ├── issue_tracker.py          # tickets in Supabase Postgres
 │   ├── longtermmemory.py         # per-user memory on the LangGraph Postgres store
@@ -236,6 +272,13 @@ a browser or a shared client.
   2. `app_users_text_ids.sql` gives users readable IDs (`USR-000001`).
   3. `support_issues_user_fk_title.sql` links tickets to users and adds ticket titles. This is
      only needed when upgrading an older tickets table.
+- **Session costs:** the app writes to an existing Supabase table, `session_costs`, which it
+  shares with other apps and never creates or changes. The app needs these columns:
+  - `session_id` (uuid, primary key)
+  - `user_id` (text, references `app_users.id`)
+  - `answers`, `tokens`, `agent_usd` and `search_usd`
+  - `started_at` and `updated_at`
+  - for the Costs view: `upload_usd`, `testgen_usd`, `eval_usd` and the computed `total_usd`
 
 ---
 

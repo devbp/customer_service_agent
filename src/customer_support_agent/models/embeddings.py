@@ -14,6 +14,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_huggingface import HuggingFaceEmbeddings
 
 from customer_support_agent.branding import about_product
+from customer_support_agent.session_costs import record_cost
 
 from .config import LOCAL_EMBEDDING_MODEL, OPENROUTER_EMBEDDINGS_URL
 
@@ -78,7 +79,10 @@ class OpenRouterEmbeddings(Embeddings):
             if response.status_code != 200:
                 message = response.json().get("error", {}).get("message", response.text)[:300]
                 raise RuntimeError(f"OpenRouter embeddings failed (HTTP {response.status_code}): {message}")
-            data = sorted(response.json()["data"], key=lambda item: item["index"])
+            body = response.json()
+            usage = body.get("usage") or {}
+            record_cost(self.model_name, usage.get("cost"), usage.get("prompt_tokens", 0))  # search cost of the session
+            data = sorted(body["data"], key=lambda item: item["index"])
             vectors += [item["embedding"] for item in data]
         return vectors
 

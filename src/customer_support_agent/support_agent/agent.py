@@ -55,6 +55,7 @@ from langgraph.types import Command, RetryPolicy
 
 from customer_support_agent.longtermmemory import LongTermMemory
 from customer_support_agent.security import clean_text
+from customer_support_agent.session_costs import SessionCostStore, track_session_cost
 
 from .utils.nodes import (
     RESOLVABLE_STATUSES,
@@ -84,6 +85,9 @@ from .utils.nodes import (
 )
 from .utils.state import SupportChatState
 from .utils.tools import DB_URI, MEMORY_NAMESPACE, issue_tracker
+
+# What each session costs (Supabase session_costs); the table is created on first use.
+cost_store = SessionCostStore()
 
 
 # --- Routers: read the state a node just wrote and name the next node ---
@@ -240,7 +244,15 @@ def handle_message(
 
     Returns the graph result: result["__interrupt__"] holds a new question, else
     result["response"] is the reply.
+
+    Every model call made for the message is counted, and its cost is added to the session's
+    row in the session_costs table (session_costs.py).
     """
+    with track_session_cost(user_id, session_id, cost_store):
+        return _handle_message(app, session_id, user_id, message, decision)
+
+
+def _handle_message(app, session_id: str, user_id: str, message: str, decision: str | None) -> dict:
     config = session_config(session_id, user_id)
     snapshot = app.get_state(config)
     if not snapshot.interrupts:

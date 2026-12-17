@@ -19,6 +19,7 @@ from langchain_core.documents import Document
 from pydantic import BaseModel, Field
 
 from customer_support_agent.branding import about_product
+from customer_support_agent.session_costs import SEARCH_TAG
 
 from .config import FALLBACK_MODELS, LOCAL_RERANK_MODEL, ONLINE_RERANK_MODEL
 
@@ -126,7 +127,8 @@ class LLMReranker:
 
             names = list(dict.fromkeys([self.model_name, *FALLBACK_MODELS]))
             chain = [init_chat_model(name).with_structured_output(PassageScores) for name in names]
-            self._model = chain[0].with_fallbacks(chain[1:]) if len(chain) > 1 else chain[0]
+            model = chain[0].with_fallbacks(chain[1:]) if len(chain) > 1 else chain[0]
+            self._model = model.with_config(tags=[SEARCH_TAG])  # its cost counts as search
         return self._model
 
     def rerank(self, query: str, docs: list[Document]) -> list[tuple[Document, float]]:

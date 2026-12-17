@@ -238,6 +238,7 @@ def main() -> None:
     tracker = FakeTracker()
     N.issue_tracker = T.issue_tracker = A.issue_tracker = tracker
     N.security_guard = A.security_guard = SecurityGuard()
+    A.cost_store = None  # count costs, but write nothing to Supabase
 
     print(f"Running the agent on {len(goldens)} goldens...")
     with ThreadPoolExecutor(args.workers) as pool:

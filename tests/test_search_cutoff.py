@@ -81,10 +81,15 @@ def test_online_reranker_uses_fallback_models_and_reports_failure(monkeypatch):
 
         def with_structured_output(self, schema):
             built.append(self.name)
-            return SimpleNamespace(with_fallbacks=lambda rest: ("chain", self.name, len(rest)))
+            return SimpleNamespace(
+                with_fallbacks=lambda rest: SimpleNamespace(
+                    with_config=lambda tags: ("chain", self.name, len(rest), tags)
+                )
+            )
 
     monkeypatch.setattr(chat_models, "init_chat_model", FakeModel)
-    assert rerankers.LLMReranker("openrouter:some/model")._load() == ("chain", "openrouter:some/model", 1)
+    # the model and one fallback (duplicates dropped), tagged so their cost counts as search
+    assert rerankers.LLMReranker("openrouter:some/model")._load() == ("chain", "openrouter:some/model", 1, ["kb_search"])
     assert built == ["openrouter:some/model", "openrouter:fallback/one"]  # no duplicates
 
 

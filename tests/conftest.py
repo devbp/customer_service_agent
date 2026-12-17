@@ -13,7 +13,7 @@ import os
 import re
 
 import pytest
-from fakes import FakeTracker
+from fakes import FakeCostStore, FakeTracker
 
 def pytest_addoption(parser):
     parser.addoption("--live", action="store_true", help="run tests that call the models (costs money)")
@@ -47,6 +47,9 @@ def pytest_configure(config):
     kb.ChromaFAQKnowledgeBase = OfflineKB
     it.IssueTracker.setup = lambda self: None
     it.IssueTracker._connect = lambda self: (_ for _ in ()).throw(RuntimeError("offline tests must use FakeTracker"))
+    import customer_support_agent.session_costs as sc
+
+    sc.SessionCostStore._connect = lambda self: (_ for _ in ()).throw(RuntimeError("offline tests must use FakeCostStore"))
 
 
 def pytest_collection_modifyitems(config, items):
@@ -103,6 +106,9 @@ def _patch_tracker(monkeypatch, tracker):
 
     for module in (N, T, A):
         monkeypatch.setattr(module, "issue_tracker", tracker)
+    from customer_support_agent.support_agent import agent as A
+
+    monkeypatch.setattr(A, "cost_store", FakeCostStore())  # session costs in memory
 
 
 def _compile(chat_user="alice"):
