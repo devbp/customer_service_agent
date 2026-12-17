@@ -8,6 +8,8 @@ from langgraph.store.postgres import PostgresStore
 
 load_dotenv()
 
+SETTINGS_CATEGORY = "settings"  # get_setting / set_setting; kept by clear(keep=...)
+
 
 class LongTermMemory:
     """Per-user long-term memory backed by LangGraph's PostgresStore.
@@ -64,6 +66,14 @@ class LongTermMemory:
         if store.get(namespace, "user") is None:
             store.put(namespace, "user", {"user_id": user_id, **info})
 
+    def get_setting(self, user_id: str, name: str, default=None):
+        """One of the user's settings (e.g. "delete_tickets"); `default` if never set."""
+        item = self._require_store().get(self._user_namespace(user_id, SETTINGS_CATEGORY), name)
+        return item.value["value"] if item else default
+
+    def set_setting(self, user_id: str, name: str, value) -> None:
+        self._require_store().put(self._user_namespace(user_id, SETTINGS_CATEGORY), name, {"value": value})
+
     def users(self) -> list[str]:
         """Every user ID that has anything stored under this memory's namespace."""
         namespaces = self._require_store().list_namespaces(
@@ -90,18 +100,21 @@ class LongTermMemory:
         """Remove one fact by its key."""
         self._require_store().delete(self._user_namespace(user_id, category), key)
 
-    def clear(self, user_id: str) -> int:
-        """Delete everything stored for the user (every category). Returns the items deleted."""
+    def clear(self, user_id: str, keep: tuple[str, ...] = ()) -> int:
+        """Delete everything stored for the user, except the categories in `keep` (e.g.
+        ("settings",)). Returns the items deleted."""
         store = self._require_store()
-        deleted = 0
-        while True:
-            # search() matches the namespace prefix, so this covers profile, issues, account, ...
-            items = store.search(self._user_namespace(user_id), limit=self.limit)
-            if not items:
-                return deleted
-            for item in items:
-                store.delete(tuple(item.namespace), item.key)
-            deleted += len(items)
+        prefix = self._user_namespace(user_id)
+        # search() matches the namespace prefix, so this covers profile, issues, account, ...
+        # Collect first, then delete: deleting while paging would skip items.
+        items, offset = [], 0
+        while page := store.search(prefix, limit=self.limit, offset=offset):
+            items += page
+            offset += len(page)
+        doomed = [item for item in items if tuple(item.namespace)[len(prefix) : len(prefix) + 1] not in {(c,) for c in keep}]
+        for item in doomed:
+            store.delete(tuple(item.namespace), item.key)
+        return len(doomed)
 
 
 if __name__ == "__main__":

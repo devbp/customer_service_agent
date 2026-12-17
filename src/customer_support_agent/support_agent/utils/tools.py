@@ -21,6 +21,8 @@ DB_URI = os.environ["DATABASE_URL"]
 MEMORY_NAMESPACE = "customer_support"
 PROFILE = "profile"
 ISSUES = "issues"
+# Per-user setting (LongTermMemory.get_setting): may the agent delete the user's tickets?
+DELETE_TICKETS_SETTING = "delete_tickets"
 
 # Issues live in the support_issues table in Supabase Postgres (SUPABASE_DB_URL);
 # checkpoints and long-term memory stay in the local DATABASE_URL.
@@ -69,6 +71,24 @@ def create_bug(
     issue = issue_tracker.create_issue(runtime.context.user_id, title, issue_description, issue_type)
     issue = {**issue, "created_date": issue["created_date"].isoformat()}
     return f"Created {issue['bug_id']} (status {issue['status']}).", issue
+
+
+@tool(response_format="content_and_artifact")
+def delete_bug(runtime: ToolRuntime[SupportContext], bug_id: str) -> tuple[str, dict | None]:
+    """Delete one of the customer's own bugs from the support_issues table, for good.
+    Only when the customer asks to delete it; they must approve this before it runs.
+
+    Args:
+        bug_id: The bug's ID, e.g. "BUG-00012".
+    """
+    # Checked here as well: the tool is hidden from the model unless deletion is turned on,
+    # but this holds even if the model calls it anyway.
+    if not runtime.context.can_delete:
+        return "Deleting tickets is turned off for this customer.", None
+    issue = issue_tracker.delete_issue(bug_id.strip().upper(), runtime.context.user_id)
+    if issue is None:
+        return f"You don't have a ticket {bug_id}, so nothing was deleted.", None
+    return f"Deleted {issue['bug_id']}.", issue
 
 
 @tool

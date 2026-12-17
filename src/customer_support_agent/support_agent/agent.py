@@ -10,6 +10,9 @@ Workflow for each request:
 3. Search the FAQ knowledge base and reply with the solution.
    If it answers an existing issue that is still open (or in progress), that issue is
    closed and the reply tells the user (close_issue).
+   Asked to delete a bug: the issue agent calls delete_bug, which also pauses for approval.
+   Only if the user turned "Let the assistant delete my tickets" on in Settings; otherwise
+   the model never sees the tool.
 4. No solution in the knowledge base:
    - new problem: the issue agent calls create_bug, which pauses for the user's approval
      (HumanInTheLoopMiddleware) and, on "yes", creates the bug and returns its ID.
@@ -93,6 +96,10 @@ def route_request(
     bug_id = request["bug_id"] if request["bug_id"] != state.get("missing_bug_id") else ""
     if request.get("list_bugs"):
         return "manage_issues"  # the issue agent lists them
+    if request.get("delete_bug"):
+        if bug_id:
+            return "manage_issues"  # the issue agent deletes it (after the user approves)
+        return "give_up" if state.get("questions_asked", 0) >= MAX_QUESTIONS else "ask_user"
     if bug_id:
         return "lookup_issue"
     if request["description"]:

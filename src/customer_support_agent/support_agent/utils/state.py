@@ -14,6 +14,7 @@ class RequestAnalysis(TypedDict):
     """The problem and/or issue ID in the customer's messages so far."""
 
     list_bugs: bool  # the customer asks to see their existing bugs / issue IDs
+    delete_bug: bool  # the customer asks to delete one of their bugs
     bug_id: str  # issue ID the customer gave, e.g. "BUG-00001"; "" if none
     description: str  # the problem in the customer's words; "" if they have not described one
     issue_type: IssueType
@@ -44,6 +45,7 @@ class SupportContext:
     the model, so the model cannot list or create bugs for another user."""
 
     user_id: str
+    can_delete: bool = False  # the customer turned on ticket deletion in Settings
 
 
 class SupportChatState(TypedDict):
@@ -61,6 +63,7 @@ class SupportChatState(TypedDict):
     found_issue: dict | None  # existing issue row from Postgres
     missing_bug_id: str | None  # bug ID the user gave that is not in the database
     created_issue: dict | None  # new issue row inserted into Postgres
+    deleted_issue: dict | None  # issue the customer deleted
     closed_issue: dict | None  # existing issue closed because the knowledge base answered it
     search_results: list[str] | None  # knowledge base passages
     solved: bool | None  # whether the knowledge base had a solution

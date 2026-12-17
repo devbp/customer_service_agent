@@ -141,6 +141,17 @@ class IssueTracker:
                 return None
             return conn.execute(f"SELECT {COLUMNS} FROM {FROM} WHERE i.bug_id = %s", (bug_id,)).fetchone()
 
+    def delete_issue(self, bug_id: str, username: str) -> dict | None:
+        """Delete one of the user's own issues for good; returns the deleted issue, or None if
+        the user has no issue with that ID."""
+        with self._connect() as conn:
+            return conn.execute(
+                "DELETE FROM support_issues i USING app_users u "
+                "WHERE u.id = i.user_id AND i.bug_id = %s AND u.username = %s "
+                "RETURNING i.bug_id, i.title, i.issue_type, i.status",
+                (bug_id, username),
+            ).fetchone()
+
 
 if __name__ == "__main__":
     tracker = IssueTracker()

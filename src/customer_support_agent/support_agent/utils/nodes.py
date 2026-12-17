@@ -7,7 +7,9 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     HumanInTheLoopMiddleware,
     ModelCallLimitMiddleware,
+    ModelRequest,
     SummarizationMiddleware,
+    wrap_model_call,
 )
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
@@ -20,10 +22,12 @@ from customer_support_agent.security import UNTRUSTED_TEXT_RULE, SecurityGuard, 
 
 from .state import Decision, PersonalInfo, RequestAnalysis, Resolution, SupportChatState, SupportContext
 from .tools import (
+    DELETE_TICKETS_SETTING,
     ISSUES,
     MEMORY_NAMESPACE,
     PROFILE,
     create_bug,
+    delete_bug,
     issue_tracker,
     list_user_bugs,
     search_faq,
@@ -48,6 +52,8 @@ ANALYZE_PROMPT = """You read a customer's support chat request.
 list_bugs: true if they ask to see, list or look up their existing bugs, issues, tickets or
   issue IDs (e.g. "what are my bug IDs?", "show my open issues"); otherwise false.
   Asking about one specific issue ID (e.g. "what about BUG-00007?") is NOT list_bugs.
+delete_bug: true if they ask to delete or remove one of their bugs/issues/tickets (e.g.
+  "delete BUG-00007", "remove my ticket 7"); otherwise false. Closing is NOT deleting.
 bug_id: the issue ID they gave (formats like BUG-00001, bug 1, #1); "" if none.
 description: the problem they describe, in their words; "" if they have not described a
   problem (greetings like "hi" or "I need help" are not a problem description). A how-to
@@ -89,6 +95,8 @@ ISSUE_AGENT_PROMPT = f"""You manage a customer's support issues (bugs) in the da
 - To log a new bug, call create_bug right away with the description and issue type you are
   given, and a short title you write for it (at most 10 words, no bug ID). Do NOT ask the customer for permission yourself: the system shows them an approval
   question before the tool runs. If they reject it, do not try again.
+- To delete a bug, call delete_bug with the bug ID you are given. The system asks the
+  customer to approve it first. Never delete a bug the customer did not name.
 - Call each tool at most once. After the tool result, reply in one short sentence.
 {UNTRUSTED_TEXT_RULE}"""
 
@@ -146,20 +154,39 @@ def bug_offer_question(*_) -> str:
     )
 
 
-# Issue agent: the only agent that touches the issue table. It lists the user's bugs and
-# creates new ones; create_bug pauses for the user's approval first. Run inside a graph node,
+def delete_offer_question(tool_call, *_) -> str:
+    """The question the user sees when delete_bug waits for approval."""
+    return (
+        f"Do you want me to permanently delete {tool_call['args'].get('bug_id', 'this bug')}? "
+        "This can't be undone."
+    )
+
+
+@wrap_model_call
+def hide_delete_unless_enabled(request: ModelRequest, handler):
+    """The model sees delete_bug only when the customer turned ticket deletion on."""
+    if not request.runtime.context.can_delete:
+        request = request.override(tools=[t for t in request.tools if getattr(t, "name", "") != "delete_bug"])
+    return handler(request)
+
+
+# Issue agent: the only agent that touches the issue table. It lists the user's bugs, creates
+# new ones and (if the user turned it on) deletes them; create_bug and delete_bug pause for
+# the user's approval first. Run inside a graph node,
 # it uses the graph's checkpointer, so the pause survives between chat messages.
 issue_agent = create_agent(
     model=model,
-    tools=[list_user_bugs, create_bug],
+    tools=[list_user_bugs, create_bug, delete_bug],
     system_prompt=ISSUE_AGENT_PROMPT,
     context_schema=SupportContext,
     middleware=[
         call_limit,
         *fallback,
+        hide_delete_unless_enabled,
         HumanInTheLoopMiddleware(
             interrupt_on={
                 "create_bug": {"allowed_decisions": ["approve", "reject"], "description": bug_offer_question},
+                "delete_bug": {"allowed_decisions": ["approve", "reject"], "description": delete_offer_question},
                 "list_user_bugs": False,  # read-only: no approval needed
             }
         ),
@@ -226,6 +253,7 @@ def read_message(state: SupportChatState) -> dict:
         "found_issue": None,
         "missing_bug_id": None,
         "created_issue": None,
+        "deleted_issue": None,
         "closed_issue": None,
         "search_results": None,
         "solved": None,
@@ -297,11 +325,12 @@ def give_up(state: SupportChatState) -> dict:
 def ask_user(state: SupportChatState) -> dict:
     """Ask for the problem or bug ID; the answer is re-analyzed."""
     missing = state.get("missing_bug_id")
-    question = (
-        f"I couldn't find issue {missing} in your issues. Please describe the problem so I can help."
-        if missing
-        else ASK_PROBLEM
-    )
+    if (state.get("request") or {}).get("delete_bug"):
+        question = "Which ticket do you want to delete? Please give its ID (e.g. BUG-00001)."
+    elif missing:
+        question = f"I couldn't find issue {missing} in your issues. Please describe the problem so I can help."
+    else:
+        question = ASK_PROBLEM
     answer, messages = ask(question)
     return {
         "messages": messages,
@@ -392,12 +421,32 @@ def close_issue(state: SupportChatState) -> dict:
     return {"closed_issue": closed, "found_issue": closed, "response": f"{state['response']}\n\n{note}"}
 
 
-def manage_issues(state: SupportChatState) -> dict:
-    """Database work through the issue agent: list the user's bugs, or (no solution found)
-    create a new bug. create_bug pauses for the user's approval (HumanInTheLoopMiddleware);
-    handle_message in agent.py turns their yes/no into the approve/reject decision."""
+def deletion_enabled(runtime: Runtime, user_id: str) -> bool:
+    """The user's "delete tickets" setting (Settings page of the chat app); off by default."""
+    memory = user_memory(runtime)
+    return bool(memory and memory.get_setting(user_id, DELETE_TICKETS_SETTING, False))
+
+
+def manage_issues(state: SupportChatState, runtime: Runtime) -> dict:
+    """Database work through the issue agent: list the user's bugs, delete one, or (no
+    solution found) create a new bug. create_bug and delete_bug pause for the user's approval
+    (HumanInTheLoopMiddleware); handle_message in agent.py turns their yes/no into the
+    approve/reject decision."""
     request = state.get("request") or {}
-    if request.get("list_bugs"):
+    user_id = state.get("user_id", "")
+    # Read on every run (also when resuming an approval), so turning it off takes effect at once.
+    can_delete = deletion_enabled(runtime, user_id)
+    if request.get("delete_bug"):
+        if not can_delete:
+            return {
+                "response": "Deleting tickets is turned off for your account. You can turn it on "
+                "under **Settings**, or ask me to look at the ticket instead."
+            }
+        if issue_tracker.get_issue(request["bug_id"], username=user_id) is None:
+            # Not theirs (or no such ticket): don't ask them to confirm a deletion that can't happen.
+            return {"response": f"You don't have a ticket {request['bug_id']}, so nothing was deleted."}
+        task = f"The customer asks to delete their bug {request['bug_id']}. Delete it."
+    elif request.get("list_bugs"):
         task = f"The customer asks:\n{state['request_text']}\n\nList their bugs."
     else:
         task = (
@@ -407,7 +456,7 @@ def manage_issues(state: SupportChatState) -> dict:
         )
     result = issue_agent.invoke(
         {"messages": [{"role": "user", "content": task}]},
-        context=SupportContext(user_id=state.get("user_id", "")),
+        context=SupportContext(user_id=user_id, can_delete=can_delete),
     )
 
     # Build the reply from what the tools actually did.
@@ -429,6 +478,13 @@ def manage_issues(state: SupportChatState) -> dict:
                 f"You can ask about it any time with the bug ID."
             )
             return {"created_issue": issue, "response": response}
+        if msg.name == "delete_bug":
+            if msg.artifact:
+                issue = msg.artifact
+                return {"deleted_issue": issue, "response": f"I've deleted **{issue['bug_id']}** (\"{issue['title']}\")."}
+            if msg.status == "error":  # the user rejected it
+                return {"response": "Okay, I haven't deleted anything."}
+            return {"response": msg.content}  # not their bug, or deletion turned off
     if any(msg.name == "create_bug" for msg in tool_messages):  # the user rejected it
         return {"response": "Okay, I haven't created a bug. Let me know if there's anything else I can help with."}
     return {"response": result["messages"][-1].text}
@@ -437,13 +493,15 @@ def manage_issues(state: SupportChatState) -> dict:
 def send_reply(state: SupportChatState) -> dict:
     """Check the reply and add it to the conversation history (the caller displays it)."""
     response = guard_reply(state["response"], PRIVATE_PROMPTS)
-    issue = state.get("created_issue") or state.get("found_issue")
+    issue = state.get("created_issue") or state.get("deleted_issue") or state.get("found_issue")
     if state.get("blocked"):
         outcome = "blocked by security guard"
     elif state.get("listed_bugs"):
         outcome = "listed bug IDs"
     elif state.get("created_issue"):
         outcome = "bug created"
+    elif state.get("deleted_issue"):
+        outcome = "bug deleted"
     elif state.get("closed_issue"):
         outcome = "solved from knowledge base, issue closed"
     elif state.get("solved"):
@@ -473,11 +531,13 @@ def save_memory(state: SupportChatState, runtime: Runtime) -> dict:
     request = state.get("request") or {}
     if issue := state.get("created_issue"):
         memory.save(user_id, f"Created {issue['bug_id']} ({issue['issue_type']}): {issue['title']}", ISSUES)
+    elif issue := state.get("deleted_issue"):
+        memory.save(user_id, f"Deleted {issue['bug_id']}: {issue['title']}", ISSUES)
     elif issue := state.get("closed_issue"):
         memory.save(user_id, f"{issue['bug_id']} ({issue['title']}) answered from the knowledge base and closed", ISSUES)
     elif issue := state.get("found_issue"):
         memory.save(user_id, f"Asked about {issue['bug_id']}: {issue['title']}", ISSUES)
-    elif request.get("description") and not state.get("listed_bugs"):
+    elif request.get("description") and not state.get("listed_bugs") and not request.get("delete_bug"):
         status = "solved" if state.get("solved") else "no solution found"
         memory.save(user_id, f"{request['description']} ({status})", ISSUES)
     return {}

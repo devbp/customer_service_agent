@@ -26,6 +26,9 @@ interfaces use [Streamlit](https://streamlit.io/).
 - Asking about an open ticket that the knowledge base can now answer: the agent gives the
   answer and **closes the ticket**.
 - "Show my tickets" lists the customer's tickets and their status.
+- "Delete BUG-00012" deletes one of the customer's own tickets, after they confirm. This works
+  only if they turned on **Let the assistant delete my tickets** on the chat app's
+  **Settings** page. It's off by default, and when it's off the model never sees the tool.
 - Memory: each chat session keeps its history, and the agent remembers the customer across
   sessions (name, devices, past issues). The customer can delete all of it with
   **Clear history**.
@@ -118,7 +121,7 @@ read_message → guard → load_memory → extract_personal_info → analyze_req
 │   │   └── utils/
 │   │       ├── nodes.py          # node functions, prompts, agents and middleware
 │   │       ├── state.py          # graph state and structured-output schemas
-│   │       └── tools.py          # tools: search_faq, list_user_bugs, create_bug
+│   │       └── tools.py          # tools: search_faq, list_user_bugs, create_bug, delete_bug
 │   ├── customer_support_gui.py   # customer chat app (Streamlit)
 │   ├── admin_gui.py              # admin app: tickets, Ask assistant, knowledge base (Streamlit)
 │   ├── admin_agent.py            # the admin's ticket assistant (read-only tools)
@@ -272,7 +275,9 @@ python -m uv run python -m customer_support_agent.chroma_knowledge_base --rebuil
 - Tickets can be read and written only by this backend: row-level security is on, and the
   Supabase API roles have no grants.
 - Tools get the customer's identity from the run context, never from the model, so the agent
-  can't list or create tickets for another user.
+  can't list, create or delete tickets for another user.
+- Ticket deletion is off unless the customer turns it on in Settings. Even then, each deletion
+  needs the customer's approval, and the tool checks the setting again before it runs.
 - `auth_api.py` has `REQUIRE_ADMIN_KEY = False` for development, which means anyone who can
   reach the API can create accounts. Set it to `True` and set `ADMIN_API_KEY` before the API
   is reachable from other machines.
