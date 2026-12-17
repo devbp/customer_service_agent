@@ -111,6 +111,16 @@ read_message → load_memory ─┬─► guard ──────────�
 1. **Vector search:** Chroma finds the candidate passages closest to the question.
 2. **Re-ranking:** a re-ranker scores how well each candidate answers the question. The best
    4 go to the model, which may use **only** those passages in its answer.
+3. **Relevance cut-off (online mode):** passages scored below **0.5** are dropped, so the model
+   isn't handed off-topic text. When nothing passes, the agent says it has no answer and offers a
+   ticket. The value is `min_rerank_score` in `MODES` (`chroma_knowledge_base.py`); local mode
+   has none yet.
+   - Measured on the evaluation questions: the best matching passage scores 0.7 or more,
+     unrelated passages score 0–0.2, and questions with no answer in the knowledge base top out
+     at 0.1.
+   - The online re-ranker tries the re-rank model first, then each model in `FALLBACK_MODELS`.
+     If all of them fail, there are no scores to cut on, so search keeps the vector-search order
+     and drops nothing.
 
 | Mode | Embeddings | Re-ranking | Speed |
 |---|---|---|---|
@@ -124,6 +134,10 @@ read_message → load_memory ─┬─► guard ──────────�
   restart.
 - **Chunking:** documents are split into chunks of 1000 characters that overlap by 200.
   Website chunks start with their page's title, so the question and its answer stay together.
+  When a page needs several chunks, each later chunk also repeats the page's opening lines (up to
+  500 characters). That way a piece of a table keeps its column headings, such as which price is
+  for orders under 200 €. Changing this setting (`WEBSITE_CHUNKING`) re-embeds the website
+  chunks on the next start.
 
 ---
 
@@ -156,6 +170,8 @@ read_message → load_memory ─┬─► guard ──────────�
 │   ├── longtermmemory.py         # per-user memory on the LangGraph Postgres store
 │   ├── branding.py               # optional product name (SUPPORT_PRODUCT_NAME) for prompts and titles
 │   └── sample_faqs.pdf           # bundled sample FAQ (remove it in the admin app, or replace it)
+├── tests/                        # pytest: offline by default, --live, --integration
+├── evals/                        # DeepEval: goldens and the evaluation runner
 ├── sql/                          # one-time Supabase migrations
 ├── chroma_db/                    # vector store (created on first run, not in git)
 ├── knowledge_files/              # files and websites added in the admin app (not in git)
@@ -251,6 +267,59 @@ Terminal chat, with no login and no GUI:
 ```bash
 python -m uv run python -m customer_support_agent.support_agent
 ```
+
+---
+
+## Tests
+
+```bash
+python -m uv sync                                  # once: installs pytest (dev dependency)
+python -m uv run pytest                            # offline, about 10 s
+python -m uv run pytest --live -m live             # real models on OpenRouter, about 3 min
+python -m uv run pytest --integration -m integration
+```
+
+- **Offline (default):** no network, databases or model calls. The models are scripted and
+  tickets are kept in memory. Covers the security guard's rules and limits, the
+  workflow's routing (resolve, confirm, reopen, citations, deletion, blocked messages, history),
+  settings and ticket colors. Run these after every change.
+- **`--live`:** the real models and knowledge base, with tickets and chat history in memory.
+  Covers 20 attacks and 27 support questions against the guard, and the full chat flows.
+  These cost money, and expect the knowledge base to explain how to return an item.
+- **`--integration`:** both Streamlit apps on the real databases. They read real tickets,
+  never change them, and remove the one chat thread and setting they create.
+
+Use `-m live` or `-m integration` to run only that group; without `-m`, the flag adds the group
+to the offline tests.
+
+---
+
+## Evaluation (DeepEval)
+
+```bash
+python -m uv run python evals/run_eval.py              # all goldens: about 10 min, about $2.50 for the judge
+python -m uv run python evals/run_eval.py --limit 5    # a quick sample
+```
+
+- **Goldens** (`evals/goldens.json`, written by `evals/build_goldens.py`): 32 questions, each with
+  an expected answer and the knowledge base passage it comes from. 26 are answerable (2 are
+  follow-ups that need the earlier message), 3 aren't covered by the knowledge base, and 3
+  should be refused. They match the current knowledge base; after changing it, edit
+  `build_goldens.py` and run it again.
+- **How it runs:** every golden goes through the real workflow, with the real models and
+  knowledge base. Tickets and memory are kept in memory. A different model
+  (`anthropic/claude-sonnet-5.5` by default, `--judge` to change it) scores the replies.
+- **Metrics:**
+  - Outcome: did the agent take the expected path (answer, ticket offer, refusal)?
+  - Correctness: does the reply match the expected answer?
+  - Grounded: is every claim in the retrieved passages?
+  - DeepEval's Answer Relevancy and Faithfulness.
+  - Contextual Precision, Recall and Relevancy, for retrieval.
+  - Faithfulness only catches claims that *contradict* the passages, so Grounded is the
+    stricter check for invented details.
+- **Results:** a summary in the terminal and in `evals/results/summary-<time>.md`, plus
+  DeepEval's JSON files. Nothing is uploaded: telemetry is off, and Confident AI is used only if
+  `CONFIDENT_API_KEY` is set.
 
 ---
 

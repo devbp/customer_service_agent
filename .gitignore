@@ -21,3 +21,7 @@ chroma_db/
 knowledge_files/
 # Knowledge base model mode (local / online), set in the admin app
 kb_settings.json
+
+# DeepEval: run results and local cache
+evals/results/
+.deepeval/

@@ -36,3 +36,16 @@ dependencies = [
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "deepeval>=4.3.7",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: calls the models on OpenRouter (costs money); run with --live",
+    "integration: uses the real databases and Streamlit apps; run with --integration",
+]

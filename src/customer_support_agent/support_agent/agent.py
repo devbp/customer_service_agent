@@ -105,12 +105,14 @@ def route_request(
     request = state["request"]
     # A bug ID we already know is missing must not send us back to lookup_issue.
     bug_id = request["bug_id"] if request["bug_id"] != state.get("missing_bug_id") else ""
-    if request.get("list_bugs"):
-        return "manage_issues"  # the issue agent lists them
+    # Deleting comes first: "delete one of my tickets" may also read as a list request, and
+    # manage_issues acts on delete_bug.
     if request.get("delete_bug"):
         if bug_id:
             return "manage_issues"  # the issue agent deletes it (after the user approves)
         return "give_up" if state.get("questions_asked", 0) >= MAX_QUESTIONS else "ask_user"
+    if request.get("list_bugs"):
+        return "manage_issues"  # the issue agent lists them
     if bug_id:
         return "lookup_issue"
     if request["description"]:

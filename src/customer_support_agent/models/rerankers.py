@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from customer_support_agent.branding import about_product
 
-from .config import LOCAL_RERANK_MODEL, ONLINE_RERANK_MODEL
+from .config import FALLBACK_MODELS, LOCAL_RERANK_MODEL, ONLINE_RERANK_MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +109,9 @@ Judge only by the passage text. Return a score for every passage number."""
 
 
 class LLMReranker:
-    """Scores all passages in one call to a chat model on OpenRouter. If the call fails, the
-    vector search order is kept (scores count down from 1), so search still works."""
+    """Scores all passages in one call to a chat model on OpenRouter (FALLBACK_MODELS if it
+    fails). If every model fails, the vector search order is kept with score None, so search
+    still works but nothing is cut off on made-up scores."""
 
     def __init__(self, model: str = ONLINE_RERANK_MODEL, max_chars: int = 1500):
         self.model_name = model
@@ -118,10 +119,14 @@ class LLMReranker:
         self._model = None
 
     def _load(self):
+        """The scoring model, then FALLBACK_MODELS in order if a call fails (outage, rate
+        limit, a model the account may not use), like the agent's fallback middleware."""
         if self._model is None:
             from langchain.chat_models import init_chat_model
 
-            self._model = init_chat_model(self.model_name).with_structured_output(PassageScores)
+            names = list(dict.fromkeys([self.model_name, *FALLBACK_MODELS]))
+            chain = [init_chat_model(name).with_structured_output(PassageScores) for name in names]
+            self._model = chain[0].with_fallbacks(chain[1:]) if len(chain) > 1 else chain[0]
         return self._model
 
     def rerank(self, query: str, docs: list[Document]) -> list[tuple[Document, float]]:
@@ -135,10 +140,11 @@ class LLMReranker:
             )
             by_index = {s.index: s.score for s in result.scores}
         except Exception:
-            logger.exception("Online re-ranking failed; keeping the vector search order")
+            logger.exception("Online re-ranking failed with every model; keeping the vector search order")
             by_index = {}
         if not by_index:
-            return [(d, 1 - i / len(docs)) for i, d in enumerate(docs)]
+            # No scores: the caller must not filter on them (score None = not re-ranked).
+            return [(d, None) for d in docs]
         scored = [(d, by_index.get(i, 0.0)) for i, d in enumerate(docs)]
         # Stable sort: ties keep the vector search order.
         return sorted(scored, key=lambda pair: pair[1], reverse=True)

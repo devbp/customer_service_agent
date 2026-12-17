@@ -81,6 +81,11 @@ MODES: dict[str, dict] = {
         # The online re-ranker scores all candidates in one call, so it can look at more
         # of them (the local one scores each candidate separately: slower per candidate).
         "min_fetch_k": 16,
+        # Passages the re-ranker scores below this are dropped (it scores 0-1: 1 answers the
+        # question, 0.5 partly answers it). Measured on the evaluation goldens: the passage
+        # that answers a question scores 0.7 or more; filler mostly 0-0.2. Local mode has no
+        # cut-off: its re-ranker's scores are on another scale and haven't been measured.
+        "min_rerank_score": 0.5,
     },
 }
 DEFAULT_MODE: Mode = "local"
@@ -155,7 +160,18 @@ def website_file_name(site: str) -> str:
     return re.sub(r"[^A-Za-z0-9.-]+", "_", site).strip("_") + ".json"
 
 
-WEBSITE_CHUNKING = "titled"  # change this to re-embed every saved website on the next sync
+WEBSITE_CHUNKING = "titled-lead"  # change this to re-embed every saved website on the next sync
+LEAD_CHARS = 500  # opening of a long page repeated at the top of its later chunks
+
+
+def page_lead(text: str, limit: int = LEAD_CHARS) -> str:
+    """The page's opening lines, up to `limit` characters (whole lines; at least one)."""
+    lead: list[str] = []
+    for line in text.splitlines():
+        if lead and len(" ".join(lead + [line])) > limit:
+            break
+        lead.append(line.strip())
+    return " ".join(part for part in lead if part)[: limit * 2]
 
 
 def load_website_chunks(path: Path) -> list[Document]:
@@ -163,7 +179,10 @@ def load_website_chunks(path: Path) -> list[Document]:
     kind = 'website', url and title of the page.
     Every chunk starts with its page's title: a page split into several chunks would
     otherwise have the question (e.g. "How do I return an item?") in no chunk but the
-    first, and that one alone might hold no answer."""
+    first, and that one alone might hold no answer. Later chunks of a long page also repeat
+    the page's opening lines (page_lead), which hold what the rest refers to: a table's column
+    headings ("Delivery Time, Shipping costs - order value over 200€") or the topic. Without
+    them a chunk like "Spain / 3 - 5 working days / 12.99 € / 9.99 €" can't be read alone."""
     saved = json.loads(Path(path).read_text(encoding="utf-8"))
     chunks: list[Document] = []
     for page in saved["pages"]:
@@ -172,9 +191,12 @@ def load_website_chunks(path: Path) -> list[Document]:
         if title and text.startswith(title):  # pages saved with the title already in front
             text = text[len(title):].lstrip()
         meta = {"source": saved["site"], "kind": "website", "url": page["url"], "title": title}
-        for chunk in split_documents([Document(page_content=text, metadata=meta)]):
-            if title:
-                chunk.page_content = f"{title}\n\n{chunk.page_content}"
+        lead = page_lead(text)
+        for number, chunk in enumerate(split_documents([Document(page_content=text, metadata=meta)])):
+            body = chunk.page_content
+            if number > 0 and lead and not body.startswith(lead[:50]):
+                body = f"{lead} [...]\n\n{body}"
+            chunk.page_content = f"{title}\n\n{body}" if title else body
             chunks.append(chunk)
     return chunks
 
@@ -214,6 +236,7 @@ class ChromaFAQKnowledgeBase:
         settings = MODES[mode]
         self.mode = mode
         self.embedding_model = settings["embedding_model"]
+        self.min_rerank_score: float | None = settings.get("min_rerank_score")
         self.collection_name = self.base_collection + settings["collection_suffix"]
         if mode == "online":
             self.embeddings: Embeddings = OpenRouterEmbeddings(self.embedding_model)
@@ -494,19 +517,27 @@ class ChromaFAQKnowledgeBase:
     # --- Search ---
 
     def search(self, query: str, k: int = 4, rerank: bool = True) -> list[Document]:
-        """Return the k chunks that best answer the query.
+        """Return up to k chunks that answer the query, best first.
 
         Two stages: the vector search finds fetch_k candidates, then the active mode's
         re-ranker scores them and the top k are returned, each with metadata["rerank_score"]
-        (0-1). rerank=False (or no reranker) is plain vector search.
+        (0-1). Chunks scoring below the mode's min_rerank_score are left out, so fewer than k
+        (or none, when nothing answers the query) may come back. If re-ranking failed, the
+        vector search order is used, without a cut-off. rerank=False (or no reranker) is plain
+        vector search.
         """
         self._reload_if_changed()  # follow mode switches and files added elsewhere
         if not (rerank and self.reranker):
             return self.store.similarity_search(query, k=k)
         fetch_k = max(self.fetch_k, MODES[self.mode].get("min_fetch_k", 0), k)
         candidates = self.store.similarity_search(query, k=fetch_k)
+        ranked = self.reranker.rerank(query, candidates)
+        if ranked and ranked[0][1] is None:  # re-ranking failed: no scores to cut on
+            return [doc for doc, _ in ranked[:k]]
         results = []
-        for doc, score in self.reranker.rerank(query, candidates)[:k]:
+        for doc, score in ranked[:k]:
+            if self.min_rerank_score is not None and score < self.min_rerank_score:
+                break  # sorted best first: the rest score lower
             doc.metadata["rerank_score"] = round(score, 4)
             results.append(doc)
         return results
