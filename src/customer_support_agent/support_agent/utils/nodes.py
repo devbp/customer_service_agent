@@ -59,7 +59,15 @@ description: the problem they describe, in their words; "" if they have not desc
   problem (greetings like "hi" or "I need help" are not a problem description). A how-to
   question about the product (e.g. "How do I reset my gateway?") IS a description.
 issue_type: question, bug (broken/erroring), billing, feature (request), or complex.
-Consider the whole REQUEST, including answers to follow-up questions; later lines win."""
+Consider the whole REQUEST, including answers to follow-up questions; later lines win.
+
+EARLIER CONVERSATION (if given) is the end of this chat session before the REQUEST. Use it only
+to understand what the REQUEST refers to:
+- If the REQUEST points back to something earlier ("it", "that ticket", "step 3", "still not
+  working", "the other lamp"), fill in bug_id and description from it, so description makes
+  sense on its own (e.g. "Step 3 of returning an item: where do I get the return label?").
+- If the REQUEST is a new topic, ignore EARLIER CONVERSATION: never copy a bug ID or problem
+  from it into an unrelated request."""
 
 PERSONAL_INFO_PROMPT = """Extract personal information the customer states about themselves
 in their message: name, email, phone, location, devices or products they own, setup details,
@@ -77,6 +85,8 @@ Rules:
   answers THIS problem. Related but general information (e.g. a full system reset for an
   unrelated symptom) does not count. If your reply would have to say the context doesn't
   cover the problem, solved must be false (the reply is then not shown).
+- used_passages: the numbers of the CONTEXT passages ([1], [2], ...) your reply is based on.
+  If no passage supports the reply, solved must be false. Don't write the numbers in the reply.
 - If an ISSUE is given, mention its ID, but not its status: the system adds what happens
   to the issue after your reply.
 - If NOT FOUND names an issue ID, say briefly that it was not found.
@@ -226,6 +236,11 @@ def ask(question: str) -> tuple[str, list[AnyMessage]]:
     return answer, [AIMessage(question), HumanMessage(answer)]
 
 
+def source_labels(passages: list[str]) -> list[str]:
+    """Each passage's source label ("[FAQ page 3]" -> "FAQ page 3"), once each, in order."""
+    return list(dict.fromkeys(p.split("\n", 1)[0].strip().removeprefix("[").removesuffix("]") for p in passages))
+
+
 def mark_blocked(message: HumanMessage) -> HumanMessage:
     """The same message, flagged: it stays visible in the chat but no agent reads it again."""
     return message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, "blocked": True}})
@@ -234,6 +249,22 @@ def mark_blocked(message: HumanMessage) -> HumanMessage:
 def safe_history(messages: list[AnyMessage]) -> list[AnyMessage]:
     """The conversation without the messages the security guard stopped."""
     return [m for m in messages if not m.additional_kwargs.get("blocked")]
+
+
+HISTORY_MESSAGES = 6  # earlier messages the request analyzer sees
+HISTORY_CHARS = 500  # per message; agent replies can be long
+
+
+def earlier_conversation(state: SupportChatState) -> str:
+    """The last few messages of the session before this request (blocked ones left out),
+    as text for the request analyzer."""
+    earlier = safe_history(state.get("messages", [])[: state.get("history_start", 0)])[-HISTORY_MESSAGES:]
+    lines = []
+    for m in earlier:
+        speaker = "Customer" if isinstance(m, HumanMessage) else "Agent"
+        text = " ".join(m.text.split())
+        lines.append(f"{speaker}: {text[:HISTORY_CHARS]}{'...' if len(text) > HISTORY_CHARS else ''}")
+    return "\n".join(lines)
 
 
 # --- Nodes ---
@@ -246,6 +277,7 @@ def read_message(state: SupportChatState) -> dict:
         "message": message,
         "messages": [HumanMessage(message)],
         "request_text": message,
+        "history_start": len(state.get("messages") or []),
         "blocked": None,
         "personal_facts": None,
         "request": None,
@@ -254,8 +286,10 @@ def read_message(state: SupportChatState) -> dict:
         "missing_bug_id": None,
         "created_issue": None,
         "deleted_issue": None,
-        "closed_issue": None,
+        "resolved_issue": None,
+        "reopened_issue": None,
         "search_results": None,
+        "cited_sources": None,
         "solved": None,
         "listed_bugs": None,
         "response": None,
@@ -264,18 +298,32 @@ def read_message(state: SupportChatState) -> dict:
 
 def guard(state: SupportChatState) -> dict:
     """Security guard: check the newest customer message (a new request or an answer to a
-    follow-up question) before anything is read from or saved to memory, searched or created.
-    A blocked request gets a fixed reply (route_guard in agent.py sends it to send_reply)."""
+    follow-up question). Runs at the same time as extract_personal_info and analyze_request;
+    apply_guard then discards their results if the message is blocked, before anything is
+    saved, searched or created. A blocked request gets a fixed reply."""
     message = state["messages"][-1]
     blocked = security_guard.check_message(state.get("user_id", ""), message.text, context=state["request_text"])
     if blocked is None:
         return {}
     return {
         "blocked": blocked.category,
-        "request": None,  # nothing of it goes into long-term memory
         "response": blocked.reply,
         "messages": [mark_blocked(message)],  # same ID: replaces the message
     }
+
+
+def apply_guard(state: SupportChatState, runtime: Runtime) -> dict:
+    """Runs once guard, extract_personal_info and analyze_request have all finished. A blocked
+    message: drop what the other two found (route_after_guard in agent.py sends it to
+    send_reply). Otherwise save the new personal facts; the request goes on as analyzed."""
+    if state.get("blocked"):
+        return {"request": None, "personal_facts": None}
+    facts = state.get("personal_facts") or []
+    if facts and (memory := user_memory(runtime)):
+        for fact in facts:
+            memory.save(state.get("user_id", ""), fact, PROFILE)
+    # Keep the profile in state current for the reply later in this run.
+    return {"user_profile": (state.get("user_profile") or []) + facts}
 
 
 def load_memory(state: SupportChatState, runtime: Runtime) -> dict:
@@ -290,29 +338,27 @@ def load_memory(state: SupportChatState, runtime: Runtime) -> dict:
     }
 
 
-def extract_personal_info(state: SupportChatState, runtime: Runtime) -> dict:
-    """Pick out new personal information and save it to the long-term store."""
+def extract_personal_info(state: SupportChatState) -> dict:
+    """Pick out new personal information in the newest customer message. Not saved here:
+    apply_guard saves it once the guard has passed the message."""
     info = run_agent(
         personal_info_extractor,
         [
             {
                 "role": "user",
                 "content": f"KNOWN FACTS:\n{_bullets(state.get('user_profile') or [])}\n\n"
-                f"CUSTOMER MESSAGE:\n{state['message']}",
+                f"CUSTOMER MESSAGE:\n{state['messages'][-1].text}",
             }
         ],
     )
-    facts = info.get("facts", [])
-    if facts and (memory := user_memory(runtime)):
-        for fact in facts:
-            memory.save(state.get("user_id", ""), fact, PROFILE)
-    # Keep the profile in state current for the reply later in this run.
-    return {"personal_facts": facts, "user_profile": (state.get("user_profile") or []) + facts}
+    return {"personal_facts": info.get("facts", [])}
 
 
 def analyze_request(state: SupportChatState) -> dict:
     """Find the problem and/or bug ID (route_request in agent.py decides what's next)."""
-    request = run_agent(request_analyzer, [{"role": "user", "content": f"REQUEST:\n{state['request_text']}"}])
+    earlier = earlier_conversation(state)
+    content = (f"EARLIER CONVERSATION:\n{earlier}\n\n" if earlier else "") + f"REQUEST:\n{state['request_text']}"
+    request = run_agent(request_analyzer, [{"role": "user", "content": content}])
     request["bug_id"] = normalize_bug_id(request.get("bug_id", ""))
     return {"request": request}
 
@@ -363,6 +409,7 @@ def draft_resolution(state: SupportChatState) -> dict:
     """Write the solution from the knowledge base, and report whether it actually has one."""
     issue = state.get("found_issue")
     request = state.get("request") or {}
+    results = state.get("search_results") or []
     issue_text = (
         f"{issue['bug_id']} \"{issue['title']}\" ({issue['issue_type']}, status {issue['status']}, "
         f"created {issue['created_date'][:10]}): {issue['issue_description']}"
@@ -383,14 +430,17 @@ def draft_resolution(state: SupportChatState) -> dict:
                     f"ISSUE:\n{issue_text}\n\n"
                     f"NOT FOUND: {state.get('missing_bug_id') or '(none)'}\n\n"
                     f"PROBLEM:\n{request.get('description') or state['request_text']}\n\n"
-                    f"CONTEXT:\n" + "\n\n---\n\n".join(state.get("search_results") or ["(no context found)"])
+                    f"CONTEXT:\n" + ("\n\n---\n\n".join(f"[{n}] {r}" for n, r in enumerate(results, 1)) or "(no context found)")
                 ),
             },
         ]
     )
 
-    if resolution["solved"]:
-        return {"solved": True, "response": resolution["reply"]}
+    # The model's own "solved" counts only if it names passages that exist: an answer that
+    # rests on nothing in the knowledge base is never treated as a solution.
+    cited = sorted({n for n in resolution.get("used_passages") or [] if isinstance(n, int) and 1 <= n <= len(results)})
+    if resolution["solved"] and cited:
+        return {"solved": True, "response": resolution["reply"], "cited_sources": [results[n - 1] for n in cited]}
     if issue:
         # The bug is already logged; no duplicate. The team follows up on it.
         response = (
@@ -402,23 +452,42 @@ def draft_resolution(state: SupportChatState) -> dict:
     return {"solved": False}  # route_resolution sends this to manage_issues (offer a new bug)
 
 
-CLOSABLE_STATUSES = ("open", "in_progress")
+RESOLVABLE_STATUSES = ("open", "in_progress")
+# send_reply's outcome for a ticket waiting for the customer to confirm the fix; the chat
+# app shows its confirm buttons under replies with this outcome.
+AWAITING_CONFIRMATION = "solved from knowledge base, awaiting confirmation"
 
 
-def close_issue(state: SupportChatState) -> dict:
-    """The knowledge base answered an existing open issue: close it and tell the user.
+def resolve_issue(state: SupportChatState) -> dict:
+    """The knowledge base answered an existing open issue: mark it resolved, not closed. Only
+    the customer closes it, by confirming the fix (confirm_resolution in agent.py), or an admin.
     (route_resolution in agent.py sends only solved, still-open issues here.)"""
     issue = state["found_issue"]
-    closed = issue_tracker.update_status(issue["bug_id"], "closed")
-    if closed is None:  # deleted meanwhile: just give the answer
+    resolved = issue_tracker.update_status(issue["bug_id"], "resolved")
+    if resolved is None:  # deleted meanwhile: just give the answer
         return {}
-    closed = {**closed, "created_date": closed["created_date"].isoformat()}
+    resolved = {**resolved, "created_date": resolved["created_date"].isoformat()}
     note = (
-        f"Since this answers your issue, I've **closed {closed['bug_id']}** "
-        f"(\"{closed['title']}\"). If the problem comes back, just describe it and I'll help "
-        "you open a new one."
+        f"I've marked **{resolved['bug_id']}** (\"{resolved['title']}\") as resolved. If this "
+        "fixed it, confirm and I'll close the ticket. If it didn't, tell me and I'll reopen it "
+        "for our support team."
     )
-    return {"closed_issue": closed, "found_issue": closed, "response": f"{state['response']}\n\n{note}"}
+    return {"resolved_issue": resolved, "found_issue": resolved, "response": f"{state['response']}\n\n{note}"}
+
+
+def reopen_issue(state: SupportChatState) -> dict:
+    """A ticket marked resolved came back without a solution: set it to open again, so the
+    support team sees it. (route_resolution in agent.py sends only such tickets here.)"""
+    issue = state["found_issue"]
+    reopened = issue_tracker.update_status(issue["bug_id"], "open")
+    if reopened is None:
+        return {}
+    reopened = {**reopened, "created_date": reopened["created_date"].isoformat()}
+    response = (
+        f"I've reopened **{reopened['bug_id']}**, since the earlier answer didn't solve it. "
+        f"Our support team will follow up with you by {next_day()}."
+    )
+    return {"reopened_issue": reopened, "found_issue": reopened, "response": response}
 
 
 def deletion_enabled(runtime: Runtime, user_id: str) -> bool:
@@ -502,8 +571,10 @@ def send_reply(state: SupportChatState) -> dict:
         outcome = "bug created"
     elif state.get("deleted_issue"):
         outcome = "bug deleted"
-    elif state.get("closed_issue"):
-        outcome = "solved from knowledge base, issue closed"
+    elif state.get("resolved_issue"):
+        outcome = AWAITING_CONFIRMATION
+    elif state.get("reopened_issue"):
+        outcome = "issue reopened"
     elif state.get("solved"):
         outcome = "solved from knowledge base"
     elif state.get("solved") is False:
@@ -515,7 +586,8 @@ def send_reply(state: SupportChatState) -> dict:
         response_metadata={
             "outcome": outcome,
             "bug_id": issue["bug_id"] if issue else None,
-            "sources": [r.split("\n", 1)[0] for r in state.get("search_results") or []],
+            # Only the passages the answer used (all that were searched when there's no answer).
+            "sources": source_labels(state.get("cited_sources") or state.get("search_results") or []),
         },
     )
     return {"messages": [reply], "response": response}
@@ -533,8 +605,10 @@ def save_memory(state: SupportChatState, runtime: Runtime) -> dict:
         memory.save(user_id, f"Created {issue['bug_id']} ({issue['issue_type']}): {issue['title']}", ISSUES)
     elif issue := state.get("deleted_issue"):
         memory.save(user_id, f"Deleted {issue['bug_id']}: {issue['title']}", ISSUES)
-    elif issue := state.get("closed_issue"):
-        memory.save(user_id, f"{issue['bug_id']} ({issue['title']}) answered from the knowledge base and closed", ISSUES)
+    elif issue := state.get("resolved_issue"):
+        memory.save(user_id, f"{issue['bug_id']} ({issue['title']}) answered from the knowledge base, marked resolved", ISSUES)
+    elif issue := state.get("reopened_issue"):
+        memory.save(user_id, f"{issue['bug_id']} ({issue['title']}) still not solved, reopened", ISSUES)
     elif issue := state.get("found_issue"):
         memory.save(user_id, f"Asked about {issue['bug_id']}: {issue['title']}", ISSUES)
     elif request.get("description") and not state.get("listed_bugs") and not request.get("delete_bug"):

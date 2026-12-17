@@ -6,7 +6,8 @@ different set of FAQs and it supports that product instead.
 
 When the knowledge base has the answer, the agent replies with it. When it doesn't, the agent
 offers to open a support ticket and asks the customer to approve it first. When the knowledge
-base answers a ticket that is still open, the agent closes the ticket and tells the customer.
+base answers a ticket that is still open, the agent marks it resolved, and the customer closes
+it by confirming the fix.
 
 Built with [LangChain](https://docs.langchain.com/oss/python/langchain/overview) and
 [LangGraph](https://docs.langchain.com/oss/python/langgraph/overview). Search uses
@@ -24,7 +25,9 @@ interfaces use [Streamlit](https://streamlit.io/).
 - No answer found: the agent offers to create a ticket and creates it only after the customer
   agrees. The agent writes the ticket's title.
 - Asking about an open ticket that the knowledge base can now answer: the agent gives the
-  answer and **closes the ticket**.
+  answer and marks the ticket **resolved**. Buttons under the reply ask whether it fixed the
+  problem: **Yes** closes the ticket, **No** reopens it for the support team. A resolved
+  ticket that comes back without a solution is reopened too.
 - "Show my tickets" lists the customer's tickets and their status.
 - "Delete BUG-00012" deletes one of the customer's own tickets, after they confirm. This works
   only if they turned on **Let the assistant delete my tickets** on the chat app's
@@ -56,28 +59,41 @@ interfaces use [Streamlit](https://streamlit.io/).
 ### The support workflow (LangGraph)
 
 ```
-read_message → guard → load_memory → extract_personal_info → analyze_request
-                                                                  │
-                  ┌──────────────────────┬────────────────────────┼─────────────────────┐
-             list tickets           ticket ID given           problem described     nothing yet
-                  │                      │                        │                     │
-            manage_issues          lookup_issue ──────────► search_knowledge        ask_user
-                  │                                               │               (or give_up)
-                  │                                        draft_resolution
-                  │                    ┌──────────────────────────┼─────────────────────┐
-                  │           answered + ticket open        answered, or         not answered,
-                  │                    │                  ticket not open          no ticket
-                  │               close_issue                     │                     │
-                  │                    │                          │              manage_issues
-                  │                    │                          │          (offer a ticket: the
-                  │                    │                          │           customer approves)
-                  └────────────────────┴───────────► send_reply ◄─┴─────────────────────┘
-                                                          │
-                                                     save_memory
+read_message → load_memory ─┬─► guard ─────────────────┐
+(ask_user's answers too)    ├─► extract_personal_info ─┼─► apply_guard ── blocked ──► send_reply
+                            └─► analyze_request ───────┘   (saves facts)
+                                                                │
+                                                                │
+                ┌──────────────────────┬────────────────────────┼─────────────────────┐
+           list tickets           ticket ID given           problem described     nothing yet
+                │                      │                        │                     │
+          manage_issues          lookup_issue ──────────► search_knowledge        ask_user
+                │                                               │               (or give_up)
+                │                                        draft_resolution
+                │                    ┌──────────────────────────┼─────────────────────┐
+                │           answered + ticket open        answered, or         not answered,
+                │                    │                  ticket not open          no ticket
+                │              resolve_issue                    │                     │
+                │                    │                          │              manage_issues
+                │                    │                          │          (offer a ticket: the
+                │                    │                          │           customer approves)
+                └────────────────────┴───────────► send_reply ◄─┴─────────────────────┘
+                                                        │
+                                                   save_memory
 ```
 
-- **Security guard:** every customer message, including answers to follow-up questions, passes
-  the `guard` node first. A blocked message goes straight to `send_reply` with a fixed refusal.
+- **Closing tickets:** the model's own judgement never closes a ticket. An answer counts as a
+  solution only if it names the knowledge base passages it used, and the code checks they
+  exist. Even then the ticket is only marked resolved; the customer's confirmation, or an
+  admin, closes it. `reopen_issue` (not drawn) sets a resolved ticket back to open when it
+  comes back without a solution.
+- **Three calls at once:** for every customer message, including answers to follow-up
+  questions, the security `guard`, `extract_personal_info` and `analyze_request` run in
+  parallel (about 2 s instead of 4). `apply_guard` waits for all three. A blocked message goes
+  straight to `send_reply` with a fixed refusal, and the other two results are dropped, so
+  nothing from it is saved.
+- **Conversation context:** `analyze_request` also sees the session's last 6 messages, so "it",
+  "that ticket" or "step 3" are understood. A new topic doesn't inherit an earlier ticket ID.
 - **Follow-up questions** pause the graph with `interrupt()`, and the customer's next message
   resumes it.
 - **Ticket creation** goes through a separate *issue agent* (`create_agent`).

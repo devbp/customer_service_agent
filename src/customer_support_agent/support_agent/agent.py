@@ -1,15 +1,22 @@
 """Customer support agent (answers from an FAQ knowledge base): builds the LangGraph workflow and runs it.
 
 Workflow for each request:
-0. The security guard checks every customer message (new requests and answers) for jailbreaks
-   and misuse. A blocked message gets a fixed reply; nothing else runs.
+0. Three model calls run at the same time on every customer message (new requests and
+   answers): the security guard, personal-info extraction and request analysis (which also
+   sees the last few messages, to resolve "it" or "that ticket"). apply_guard waits for all
+   three: a blocked message gets a fixed reply and the other two results are dropped, so
+   nothing is saved or acted on.
 1. Ask the user for their problem or their issue (bug) ID.
    If they ask to see their bug IDs, the issue agent lists them (list_user_bugs tool).
 2. Bug ID given: look it up in the issue table. If found, use the stored issue to find the solution.
    If not found, say so and use the problem description (asking for one if missing).
 3. Search the FAQ knowledge base and reply with the solution.
-   If it answers an existing issue that is still open (or in progress), that issue is
-   closed and the reply tells the user (close_issue).
+   If it answers an existing issue that is still open (or in progress), that issue is marked
+   resolved, not closed (resolve_issue): the model's own judgement never closes a ticket. The
+   customer confirms the fix (confirm_resolution, the chat app's buttons) and only then is it
+   closed; if it isn't fixed, it is reopened. A resolved ticket that comes back without a
+   solution is reopened too (reopen_issue). An answer counts as a solution only if it names
+   the knowledge base passages it is based on.
    Asked to delete a bug: the issue agent calls delete_bug, which also pauses for approval.
    Only if the user turned "Let the assistant delete my tickets" on in Settings; otherwise
    the model never sees the tool.
@@ -50,12 +57,15 @@ from customer_support_agent.longtermmemory import LongTermMemory
 from customer_support_agent.security import clean_text
 
 from .utils.nodes import (
-    CLOSABLE_STATUSES,
+    RESOLVABLE_STATUSES,
     GREETING,
     MAX_QUESTIONS,
     analyze_request,
+    apply_guard,
     ask_user,
-    close_issue,
+    next_day,
+    reopen_issue,
+    resolve_issue,
     decision_reader,
     draft_resolution,
     extract_personal_info,
@@ -73,24 +83,25 @@ from .utils.nodes import (
     send_reply,
 )
 from .utils.state import SupportChatState
-from .utils.tools import DB_URI, MEMORY_NAMESPACE
+from .utils.tools import DB_URI, MEMORY_NAMESPACE, issue_tracker
 
 
 # --- Routers: read the state a node just wrote and name the next node ---
 
 
-def route_guard(state: SupportChatState) -> Literal["send_reply", "load_memory", "analyze_request"]:
-    """After guard: refuse a blocked message; else start the request, or continue it if the
-    message answered a follow-up question."""
+def route_after_guard(
+    state: SupportChatState,
+) -> Literal["send_reply", "manage_issues", "lookup_issue", "search_knowledge", "give_up", "ask_user"]:
+    """After apply_guard: refuse a blocked message; else go where the analysis points."""
     if state.get("blocked"):
         return "send_reply"
-    return "analyze_request" if state.get("questions_asked") else "load_memory"
+    return route_request(state)
 
 
 def route_request(
     state: SupportChatState,
 ) -> Literal["manage_issues", "lookup_issue", "search_knowledge", "give_up", "ask_user"]:
-    """After analyze_request: list bugs, look up the bug ID, search, or ask for more."""
+    """After the analysis: list bugs, look up the bug ID, search, or ask for more."""
     request = state["request"]
     # A bug ID we already know is missing must not send us back to lookup_issue.
     bug_id = request["bug_id"] if request["bug_id"] != state.get("missing_bug_id") else ""
@@ -116,12 +127,17 @@ def route_lookup(state: SupportChatState) -> Literal["search_knowledge", "ask_us
     return "ask_user"
 
 
-def route_resolution(state: SupportChatState) -> Literal["close_issue", "send_reply", "manage_issues"]:
-    """After draft_resolution: close the user's open issue if the knowledge base answered it;
-    reply if solved or the bug already exists; else the issue agent offers a new bug."""
+def route_resolution(
+    state: SupportChatState,
+) -> Literal["resolve_issue", "reopen_issue", "send_reply", "manage_issues"]:
+    """After draft_resolution: mark the user's open issue resolved if the knowledge base
+    answered it; reopen a resolved issue that still has no solution; reply if solved or the
+    bug already exists; else the issue agent offers a new bug."""
     issue = state.get("found_issue")
-    if state.get("solved") and issue and issue["status"] in CLOSABLE_STATUSES:
-        return "close_issue"
+    if state.get("solved") and issue and issue["status"] in RESOLVABLE_STATUSES:
+        return "resolve_issue"
+    if not state.get("solved") and issue and issue["status"] == "resolved":
+        return "reopen_issue"
     if state.get("solved") or issue:
         return "send_reply"
     return "manage_issues"
@@ -132,17 +148,20 @@ def build_workflow() -> StateGraph:
     workflow = StateGraph(SupportChatState)
 
     workflow.add_node("read_message", read_message)
-    workflow.add_node("guard", guard)  # no retry: each run counts towards the rate limit
     workflow.add_node("load_memory", load_memory)
+    # These three run at the same time (one model call each), then apply_guard joins them.
+    workflow.add_node("guard", guard)  # no retry: each run counts towards the rate limit
     workflow.add_node("extract_personal_info", extract_personal_info)
     workflow.add_node("analyze_request", analyze_request)
+    workflow.add_node("apply_guard", apply_guard)
     workflow.add_node("give_up", give_up)
     workflow.add_node("ask_user", ask_user)
     workflow.add_node("lookup_issue", lookup_issue, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("search_knowledge", search_knowledge, retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node("draft_resolution", draft_resolution)
-    # Setting the status to closed twice is harmless, so a retry is safe.
-    workflow.add_node("close_issue", close_issue, retry_policy=RetryPolicy(max_attempts=3))
+    # Setting the same status twice is harmless, so a retry is safe.
+    workflow.add_node("resolve_issue", resolve_issue, retry_policy=RetryPolicy(max_attempts=3))
+    workflow.add_node("reopen_issue", reopen_issue, retry_policy=RetryPolicy(max_attempts=3))
     # Issue agent (list / create bugs). No retry policy: a retried run could create the same bug twice.
     workflow.add_node("manage_issues", manage_issues)
     workflow.add_node("send_reply", send_reply)
@@ -150,20 +169,23 @@ def build_workflow() -> StateGraph:
 
     # Fixed edges
     workflow.add_edge(START, "read_message")
-    workflow.add_edge("read_message", "guard")
-    workflow.add_edge("load_memory", "extract_personal_info")
-    workflow.add_edge("extract_personal_info", "analyze_request")
-    workflow.add_edge("ask_user", "guard")  # check the answer, then re-analyze with it
+    workflow.add_edge("read_message", "load_memory")
+    workflow.add_edge("ask_user", "load_memory")  # an answer goes through the same checks
+    # Fan out: the guard checks the message while the other two read it...
+    for node in ("guard", "extract_personal_info", "analyze_request"):
+        workflow.add_edge("load_memory", node)
+    # ...and apply_guard waits for all three before anything is saved or acted on.
+    workflow.add_edge(["guard", "extract_personal_info", "analyze_request"], "apply_guard")
     workflow.add_edge("give_up", "send_reply")
     workflow.add_edge("search_knowledge", "draft_resolution")
     workflow.add_edge("manage_issues", "send_reply")
-    workflow.add_edge("close_issue", "send_reply")
+    workflow.add_edge("resolve_issue", "send_reply")
+    workflow.add_edge("reopen_issue", "send_reply")
     workflow.add_edge("send_reply", "save_memory")
     workflow.add_edge("save_memory", END)
 
     # Conditional edges: the router reads the state and returns the next node's name.
-    workflow.add_conditional_edges("guard", route_guard)
-    workflow.add_conditional_edges("analyze_request", route_request)
+    workflow.add_conditional_edges("apply_guard", route_after_guard)
     workflow.add_conditional_edges("lookup_issue", route_lookup)
     workflow.add_conditional_edges("draft_resolution", route_resolution)
     return workflow
@@ -245,6 +267,30 @@ def handle_message(
         ),
         config,
     )
+
+
+def confirm_resolution(app, session_id: str, user_id: str, bug_id: str, fixed: bool) -> str | None:
+    """The customer's answer to "did this fix it?" for a ticket marked resolved: close it, or
+    reopen it for the support team. The reply is added to the session's history. Returns the
+    reply, or None if the user has no such ticket or it is no longer waiting for confirmation."""
+    issue = issue_tracker.get_issue(bug_id, username=user_id)  # their own tickets only
+    if issue is None or issue["status"] != "resolved":
+        return None
+    if fixed:
+        issue_tracker.update_status(bug_id, "closed")
+        reply = f"Glad that fixed it! I've closed **{bug_id}**."
+        outcome = "issue closed by customer"
+    else:
+        issue_tracker.update_status(bug_id, "open")
+        reply = f"Sorry it didn't help. I've reopened **{bug_id}**, and our support team will follow up with you by {next_day()}."
+        outcome = "issue reopened by customer"
+    # Recorded as if the last node wrote it, so the thread stays finished (no node runs).
+    app.update_state(
+        session_config(session_id, user_id),
+        {"messages": [AIMessage(reply, response_metadata={"outcome": outcome, "bug_id": bug_id})]},
+        as_node="save_memory",
+    )
+    return reply
 
 
 def reply_text(result: dict) -> str:

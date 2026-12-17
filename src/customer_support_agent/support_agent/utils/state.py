@@ -24,6 +24,7 @@ class Resolution(TypedDict):
     """Answer drafted from the knowledge base."""
 
     solved: bool  # True only if the CONTEXT actually contains a solution
+    used_passages: list[int]  # numbers of the CONTEXT passages the reply is based on
     reply: str
 
 
@@ -53,6 +54,7 @@ class SupportChatState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     message: str  # the user's message that started this request
     request_text: str  # that message plus the user's answers to follow-up questions
+    history_start: int  # how many messages the session had before this request
     user_id: str
     user_profile: list[str]  # personal info from long-term memory
     past_issues: list[str]  # earlier issues from long-term memory
@@ -64,8 +66,10 @@ class SupportChatState(TypedDict):
     missing_bug_id: str | None  # bug ID the user gave that is not in the database
     created_issue: dict | None  # new issue row inserted into Postgres
     deleted_issue: dict | None  # issue the customer deleted
-    closed_issue: dict | None  # existing issue closed because the knowledge base answered it
+    resolved_issue: dict | None  # existing issue marked resolved: the knowledge base answered it
+    reopened_issue: dict | None  # resolved issue set back to open: still no solution
     search_results: list[str] | None  # knowledge base passages
+    cited_sources: list[str] | None  # the passages the answer is based on
     solved: bool | None  # whether the knowledge base had a solution
     listed_bugs: bool | None  # the user's bug list was shown
     response: str | None

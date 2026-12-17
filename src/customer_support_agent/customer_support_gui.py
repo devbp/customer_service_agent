@@ -30,6 +30,7 @@ from customer_support_agent.longtermmemory import SETTINGS_CATEGORY, LongTermMem
 from customer_support_agent.security import MAX_MESSAGE_CHARS
 from customer_support_agent.status_colors import status_badge
 from customer_support_agent.support_agent.agent import (
+    confirm_resolution,
     approval_request,
     handle_message,
     interrupt_question,
@@ -37,7 +38,7 @@ from customer_support_agent.support_agent.agent import (
     session_config,
     workflow,
 )
-from customer_support_agent.support_agent.utils.nodes import GREETING
+from customer_support_agent.support_agent.utils.nodes import AWAITING_CONFIRMATION, GREETING
 from customer_support_agent.support_agent.utils.tools import (
     DB_URI,
     DELETE_TICKETS_SETTING,
@@ -196,6 +197,26 @@ with st.sidebar:
 # --- Pages ---
 
 
+def confirm_buttons(msg) -> None:
+    """Under a reply that marked a ticket resolved: let the customer close or reopen it.
+    Shown only while the ticket still waits for their confirmation."""
+    meta = getattr(msg, "response_metadata", None) or {}
+    bug_id = meta.get("bug_id")
+    if meta.get("outcome") != AWAITING_CONFIRMATION or not bug_id:
+        return
+    ticket = issue_tracker.get_issue(bug_id, username=user_id)
+    if ticket is None or ticket["status"] != "resolved":
+        return
+    with st.container(border=True):
+        st.markdown(f":material/help: **Did this fix your problem?** {bug_id} stays resolved until you confirm.")
+        with st.container(horizontal=True):
+            fixed = st.button(f"Yes, close {bug_id}", icon=":material/check:", type="primary", key=f"fixed_{bug_id}")
+            not_fixed = st.button("No, it's still a problem", icon=":material/undo:", key=f"not_fixed_{bug_id}")
+    if fixed or not_fixed:
+        confirm_resolution(app, session_id, user_id, bug_id, fixed=fixed)
+        st.rerun()
+
+
 def chat_page() -> None:
     """This session's history, read from the checkpointer, and the chat input."""
     st.title(f":material/support_agent: {APP_TITLE}")
@@ -205,12 +226,15 @@ def chat_page() -> None:
         st.markdown(GREETING)
 
     snapshot = app.get_state(config)
-    for msg in snapshot.values.get("messages", []):
+    messages = snapshot.values.get("messages", [])
+    for msg in messages:
         role = "user" if isinstance(msg, HumanMessage) else "assistant"
         with st.chat_message(role):
             st.markdown(msg.text)
             if isinstance(msg, AIMessage) and (meta := describe(msg)):
                 st.caption(meta)
+            if msg is messages[-1] and not snapshot.interrupts:
+                confirm_buttons(msg)
 
     # A question the agent is waiting on (the graph is paused); the next message answers it.
     decision = None
